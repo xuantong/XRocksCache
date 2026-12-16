@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+unset GIT_DIR
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+echo "Running Go tests before push / 推送前运行 Go 测试"
+go test ./...

@@ -1,0 +1,244 @@
+#![cfg(feature = "rocksdb-store")]
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::tempdir;
+use xrockscache::store::tuning::{GIB, MIB};
+use xrockscache::store::{
+    build_rocksdb_tuning, decode_value, encode_value, ResourceProfile, SetMode, SetOptions, Store,
+    StoreOptions, WriteLimiter, MAX_KEY_BYTES, MAX_TTL, MAX_VALUE_BYTES,
+};
+
+#[test]
+fn test_encode_decode_value_format() {
+    let encoded = encode_value(b"hello", 123_456_789);
+    assert_eq!(&encoded[0..4], b"XRC1");
+    assert_eq!(encoded[4], 1);
+    let (val, exp, expired) = decode_value(&encoded, 100_000).unwrap();
+    assert_eq!(val.as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(exp, 123_456_789);
+    assert!(!expired);
+
+    let (val2, _, expired2) = decode_value(&encoded, 123_456_789).unwrap();
+    assert!(val2.is_none());
+    assert!(expired2);
+}
+
+#[test]
+fn test_rocksdb_tuning_4c8g() {
+    let tuning = build_rocksdb_tuning(ResourceProfile {
+        cpu_cores: 4,
+        memory_bytes: 8 * GIB,
+        disk_free_bytes: 100 * GIB,
+        disk_used_bytes: 0,
+        disk_budget_bytes: 0,
+    });
+    assert!(tuning.auto_tuned);
+    assert_eq!(tuning.compression, "lz4");
+    assert_eq!(tuning.disk_budget_bytes, 80 * GIB);
+    assert_eq!(tuning.max_background_jobs, 3);
+    assert_eq!(tuning.max_subcompactions, 1);
+    assert!(tuning.enable_blob_files);
+    assert!(tuning.enable_blob_garbage_collection);
+    assert!(tuning.block_cache_size_bytes <= 2 * GIB);
+    assert!(tuning.write_buffer_size_bytes >= 64 * MIB);
+}
+
+#[test]
+fn test_write_limiter() {
+    let limiter = WriteLimiter::new(1024);
+    assert!(limiter.wait(-1).is_err());
+    assert!(limiter.wait(2048).is_err());
+    assert!(limiter.wait(100).is_ok());
+}
+
+#[test]
+fn test_store_crud_ttl_and_compaction() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+
+    // Basic SET / GET
+    let (old, stored) = store.set(b"k1", b"v1", SetOptions::default()).unwrap();
+    assert!(old.is_none());
+    assert!(stored);
+    assert_eq!(store.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+
+    // NX / XX / GET
+    let (old, stored) = store
+        .set(
+            b"k1",
+            b"v2",
+            SetOptions {
+                mode: SetMode::NX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!stored);
+    assert_eq!(old.as_deref(), Some(b"v1".as_slice()));
+
+    let (old, stored) = store
+        .set(
+            b"k1",
+            b"v2",
+            SetOptions {
+                mode: SetMode::XX,
+                get: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(stored);
+    assert_eq!(old.as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(store.get(b"k1").as_deref(), Some(b"v2".as_slice()));
+
+    // MSET / MGET / EXISTS / DEL
+    store.mset(&[(b"a", b"1"), (b"b", b"2")]).unwrap();
+    let mget = store.mget(&[b"a", b"missing", b"b"]).unwrap();
+    assert_eq!(mget[0].as_deref(), Some(b"1".as_slice()));
+    assert!(mget[1].is_none());
+    assert_eq!(mget[2].as_deref(), Some(b"2".as_slice()));
+    assert_eq!(store.exists(&[b"a", b"b", b"missing"]), 2);
+    assert_eq!(store.del(&[b"a", b"a", b"missing"]).unwrap(), 1);
+    assert!(store.get(b"a").is_none());
+
+    // INCRBY & overflow
+    assert_eq!(store.incr_by(b"counter", 5).unwrap(), 5);
+    assert_eq!(store.incr_by(b"counter", -2).unwrap(), 3);
+    assert!(store.incr_by(b"k1", 1).is_err());
+
+    // Guardrails
+    assert!(store.set(b"", b"v", SetOptions::default()).is_err());
+    let big_key = vec![b'k'; MAX_KEY_BYTES + 1];
+    assert!(store.set(&big_key, b"v", SetOptions::default()).is_err());
+    let big_val = vec![b'v'; MAX_VALUE_BYTES + 1];
+    assert!(store.set(b"k", &big_val, SetOptions::default()).is_err());
+    assert!(store
+        .set(
+            b"k",
+            b"v",
+            SetOptions {
+                ttl: Some(MAX_TTL + Duration::from_secs(1)),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+    // Short TTL expiration + Flush + CompactRange
+    store
+        .set(
+            b"ephemeral",
+            b"bye",
+            SetOptions {
+                ttl: Some(Duration::from_millis(80)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store.get(b"ephemeral").is_some());
+    thread::sleep(Duration::from_millis(120));
+    assert!(store.get(b"ephemeral").is_none());
+    store.flush().unwrap();
+    store.compact_range(None, None).unwrap();
+
+    // Stats populated
+    let stats = store.stats();
+    assert_eq!(
+        stats.get("rocksdb_compression").map(String::as_str),
+        Some("lz4")
+    );
+    assert_eq!(
+        stats.get("active_expire_enabled").map(String::as_str),
+        Some("false")
+    );
+
+    store.close().unwrap();
+    assert!(store.get_with_error(b"k1").is_err());
+}
+
+#[test]
+fn test_expire_under_low_write_rate_limit() {
+    let dir = tempdir().unwrap();
+    let store = Store::open_with_options(
+        dir.path(),
+        StoreOptions {
+            write_rate_mib: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    store
+        .set(b"k1", b"small-value", SetOptions::default())
+        .unwrap();
+
+    // Previously EXPIRE pre-charged 5MiB + key + 20 bytes which always failed at write_rate_mib = 5.
+    for _ in 0..20 {
+        assert!(store.expire(b"k1", Duration::from_secs(120)).unwrap());
+    }
+    let (ttl, exists, has_ttl) = store.ttl(b"k1");
+    assert!(exists);
+    assert!(has_ttl);
+    assert!(ttl > Duration::from_secs(60));
+
+    // Missing key returns Ok(false).
+    assert!(!store.expire(b"missing", Duration::from_secs(60)).unwrap());
+
+    // Zero TTL deletes the key immediately.
+    assert!(store.expire(b"k1", Duration::ZERO).unwrap());
+    assert!(store.get(b"k1").is_none());
+
+    store.close().unwrap();
+}
+
+#[test]
+fn test_invalid_params_do_not_consume_write_budget() {
+    let dir = tempdir().unwrap();
+    let store = Store::open_with_options(
+        dir.path(),
+        StoreOptions {
+            write_rate_mib: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let payload = vec![b'x'; 512 * 1024];
+    let started = Instant::now();
+    for _ in 0..20 {
+        // Invalid TTL / KEEPTTL+TTL / empty key must all fail before touching WriteLimiter.
+        assert!(store
+            .set(
+                b"k",
+                &payload,
+                SetOptions {
+                    ttl: Some(MAX_TTL + Duration::from_secs(1)),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(store
+            .set(
+                b"k",
+                &payload,
+                SetOptions {
+                    ttl: Some(Duration::from_secs(10)),
+                    keep_ttl: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(store.set(b"", &payload, SetOptions::default()).is_err());
+        assert!(store
+            .expire(b"k", MAX_TTL + Duration::from_secs(1))
+            .is_err());
+        assert!(store.expire(b"", Duration::from_secs(10)).is_err());
+        assert!(store.incr_by(b"", 1).is_err());
+    }
+    // None of those invalid requests should have slept or exhausted the 1MiB/s budget.
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(store.set(b"valid", b"ok", SetOptions::default()).is_ok());
+
+    store.close().unwrap();
+}

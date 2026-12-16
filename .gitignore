@@ -1,0 +1,66 @@
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Linker files
+*.ilk
+
+# Debugger Files
+*.pdb
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# debug information files
+*.dwo
+
+# for macOS
+.DS_Store
+
+# for IDEs
+/.idea/
+/.vscode/
+/.cache/
+
+# for build directories
+/build/
+/cmake-build-*/
+/build-*/
+
+# Build & workspace artifacts
+/target/
+/data/
+/coverage.out
+.gocache/
+
+# XRocksCache benchmark artifacts
+/benchmark/bin/
+/benchmark/results/
+/benchmark/spring-redis/target/
+
+/dist/
+
+
+

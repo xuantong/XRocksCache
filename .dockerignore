@@ -1,0 +1,17 @@
+.git
+.github
+.claude
+.devcontainer
+build
+benchmark/bin
+benchmark/results
+data
+*.exe
+*.out
+*.test
+coverage.out
+*.pyc
+.DS_Store
+.idea
+.vscode
+.cache
