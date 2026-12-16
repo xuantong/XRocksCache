@@ -71,3 +71,91 @@ fn test_file_logger_multiple_rotations_with_existing_backups() {
     assert_eq!(fs::read_to_string(&backup3).unwrap(), "old-backup-2");
     assert!(fs::read_to_string(&active_path).unwrap().contains("gen-2"));
 }
+
+#[test]
+fn test_logging_helpers_shared_writer_and_init() {
+    use chrono::NaiveDate;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
+    use xrockscache::logging::{self, parse_level, parse_log_date, LogConfig, SharedRotateWriter};
+
+    assert_eq!(parse_level("debug"), Level::DEBUG);
+    assert_eq!(parse_level("INFO"), Level::INFO);
+    assert_eq!(parse_level("warn"), Level::WARN);
+    assert_eq!(parse_level("warning"), Level::WARN);
+    assert_eq!(parse_level("error"), Level::ERROR);
+    assert_eq!(parse_level("unknown"), Level::INFO);
+
+    let d = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+    assert_eq!(parse_log_date("xrockscache-2026-05-10.log"), Some(d));
+    assert_eq!(parse_log_date("xrockscache-2026-05-10.1.log"), Some(d));
+    assert_eq!(parse_log_date("xrockscache-2026-05-10.3.log"), Some(d));
+    assert_eq!(parse_log_date("xrockscache-2026-05-10.0.log"), None);
+    assert_eq!(parse_log_date("xrockscache-2026-05-10.4.log"), None);
+    assert_eq!(parse_log_date("xrockscache-2026-05-10_1.log"), None);
+    assert_eq!(parse_log_date("other.log"), None);
+
+    // SharedRotateWriter + MakeWriter + flush + close
+    let dir = tempdir().unwrap();
+    let shared = SharedRotateWriter::new(dir.path(), 0).unwrap();
+    let mut w = shared.make_writer();
+    w.write_all(b"hello shared\n").unwrap();
+    w.flush().unwrap();
+    shared.close().unwrap();
+
+    // Oversized single log record returns InvalidInput
+    let mut drw = DailyRotateWriter::new(dir.path(), 0).unwrap();
+    let oversized = vec![b'x'; (MAX_LOG_FILE_BYTES as usize) + 1];
+    assert!(drw.write_all(&oversized).is_err());
+    drw.flush().unwrap();
+    drw.close().unwrap();
+
+    // logging::init for stdout/stderr/dir (text & json)
+    assert!(logging::init(&LogConfig::default()).unwrap().is_none());
+    assert!(logging::init(&LogConfig {
+        dir: "stdout".into(),
+        level: "debug".into(),
+        format: "json".into(),
+        retention_days: 7,
+    })
+    .unwrap()
+    .is_none());
+    assert!(logging::init(&LogConfig {
+        dir: "stderr".into(),
+        level: "warn".into(),
+        format: "text".into(),
+        retention_days: 7,
+    })
+    .unwrap()
+    .is_none());
+    assert!(logging::init(&LogConfig {
+        dir: "stderr".into(),
+        level: "error".into(),
+        format: "json".into(),
+        retention_days: 7,
+    })
+    .unwrap()
+    .is_none());
+
+    let log_dir_text = tempdir().unwrap();
+    let handle1 = logging::init(&LogConfig {
+        dir: log_dir_text.path().display().to_string(),
+        level: "info".into(),
+        format: "text".into(),
+        retention_days: 7,
+    })
+    .unwrap()
+    .unwrap();
+    handle1.close().unwrap();
+
+    let log_dir_json = tempdir().unwrap();
+    let handle2 = logging::init(&LogConfig {
+        dir: log_dir_json.path().display().to_string(),
+        level: "info".into(),
+        format: "json".into(),
+        retention_days: 7,
+    })
+    .unwrap()
+    .unwrap();
+    handle2.close().unwrap();
+}

@@ -1,4 +1,5 @@
 use std::env;
+use std::future::Future;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -38,10 +39,6 @@ fn parse_cli_bool(val: &str, flag: &str) -> Result<bool, String> {
         "false" | "0" | "no" => Ok(false),
         _ => Err(format!("invalid boolean value for {}: {}", flag, val)),
     }
-}
-
-fn parse_cli_args() -> Result<CliArgs, String> {
-    parse_cli_args_from(env::args().skip(1))
 }
 
 fn parse_cli_args_from<I, S>(iter: I) -> Result<CliArgs, String>
@@ -134,7 +131,16 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
-    let cli = parse_cli_args()?;
+    run_with_args(env::args().skip(1), shutdown_signal()).await
+}
+
+async fn run_with_args<I, S, F>(iter: I, shutdown: F) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+    F: Future<Output = ()>,
+{
+    let cli = parse_cli_args_from(iter)?;
     if cli.show_help {
         println!(
             "Usage: xrockscache [-c config] [-bind addr] [-port port] [-dir data_dir] [-requirepass pass] [-version]"
@@ -255,7 +261,7 @@ async fn run() -> Result<(), String> {
     let mut serve_err: Option<String> = None;
     let mut resp_finished = false;
     tokio::select! {
-        _ = shutdown_signal() => {
+        _ = shutdown => {
             info!("shutdown_signal_received");
         }
         res = &mut resp_handle => {
@@ -372,6 +378,22 @@ mod tests {
 
         let cli3 = parse_cli_args_from(["--version=false"]).unwrap();
         assert!(!cli3.show_version);
+
+        let cli4 = parse_cli_args_from([
+            "-bind",
+            "127.0.0.1",
+            "-dir",
+            "/tmp/d",
+            "-requirepass",
+            "pw",
+            "-h=true",
+            "--help=false",
+        ])
+        .unwrap();
+        assert_eq!(cli4.bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(cli4.dir.as_deref(), Some("/tmp/d"));
+        assert_eq!(cli4.requirepass.as_deref(), Some("pw"));
+        assert!(!cli4.show_help);
     }
 
     #[test]
@@ -380,8 +402,141 @@ mod tests {
         assert!(parse_cli_args_from(["-port=70000"]).is_err());
         assert!(parse_cli_args_from(["-port=abc"]).is_err());
         assert!(parse_cli_args_from(["-c"]).is_err());
+        assert!(parse_cli_args_from(["-bind"]).is_err());
+        assert!(parse_cli_args_from(["-port"]).is_err());
+        assert!(parse_cli_args_from(["-dir"]).is_err());
+        assert!(parse_cli_args_from(["-requirepass"]).is_err());
         assert!(parse_cli_args_from(["-version=maybe"]).is_err());
+        assert!(parse_cli_args_from(["-h=maybe"]).is_err());
         assert!(parse_cli_args_from(["-unknown=1"]).is_err());
         assert!(parse_cli_args_from(["--unknown"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_run_with_args_help_version_and_validation() {
+        run_with_args(["-h"], std::future::pending::<()>())
+            .await
+            .unwrap();
+        run_with_args(["-version"], std::future::pending::<()>())
+            .await
+            .unwrap();
+        assert!(run_with_args(
+            ["-c", "/nonexistent_xrc_cfg.conf"],
+            std::future::pending::<()>()
+        )
+        .await
+        .is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let conflict_conf = dir.path().join("conflict.conf");
+        std::fs::write(
+            &conflict_conf,
+            "port 16666\nhttp-enabled yes\nhttp-port 16666\n",
+        )
+        .unwrap();
+        let err = run_with_args(
+            ["-c", conflict_conf.to_str().unwrap()],
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("http-port must differ"));
+    }
+
+    #[tokio::test]
+    async fn test_run_with_args_resp_bind_error_and_no_http_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data_err");
+        // Occupy a port so RESP server bind fails immediately inside tokio::select!
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let conf = dir.path().join("busy.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "bind 127.0.0.1\nport {}\ndir {}\nlog-dir stdout\nhttp-enabled no\n",
+                busy_port,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let err = run_with_args(["-c", conf.to_str().unwrap()], std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        drop(occupied);
+
+        // Also test clean startup + shutdown with http-enabled=no and CLI overrides
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free.local_addr().unwrap().port();
+        drop(free);
+        let data_dir2 = dir.path().join("data_ok");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let conf_str = conf.to_str().unwrap().to_string();
+        let dir2_str = data_dir2.to_str().unwrap().to_string();
+        let port_str = free_port.to_string();
+        let h = tokio::spawn(async move {
+            run_with_args(
+                [
+                    "-c",
+                    &conf_str,
+                    "-bind",
+                    "127.0.0.1",
+                    "-port",
+                    &port_str,
+                    "-dir",
+                    &dir2_str,
+                ],
+                async move {
+                    let _ = rx.await;
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = tx.send(());
+        h.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_run_with_args_full_lifecycle_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let log_dir = dir.path().join("logs");
+
+        // Reserve two free ephemeral ports.
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let resp_port = l1.local_addr().unwrap().port();
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = l2.local_addr().unwrap().port();
+        drop(l1);
+        drop(l2);
+
+        let conf = dir.path().join("srv.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "bind 127.0.0.1\nport {}\ndir {}\nlog-dir {}\nlog-level info\nlog-format text\nactive-expire-enabled yes\nhttp-enabled yes\nhttp-bind 127.0.0.1\nhttp-port {}\n",
+                resp_port,
+                data_dir.display(),
+                log_dir.display(),
+                http_port
+            ),
+        )
+        .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let conf_str = conf.to_str().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            run_with_args(["-c", &conf_str, "-requirepass=testpw"], async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        // Wait briefly for server to listen, then trigger graceful shutdown.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let _ = tx.send(());
+        handle.await.unwrap().unwrap();
     }
 }

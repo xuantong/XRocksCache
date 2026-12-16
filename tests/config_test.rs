@@ -146,3 +146,91 @@ fn test_validate_log_level_and_format() {
         assert!(Config::load(&path).is_err(), "accepted {}", bad);
     }
 }
+
+#[test]
+fn test_config_edge_cases_and_all_fields() {
+    // Empty path returns default config.
+    let def = Config::load("").unwrap();
+    assert_eq!(def, Config::default());
+
+    let dir = tempdir().unwrap();
+    let full = dir.path().join("full.conf");
+    // Include UTF-8 BOM, comments, blank lines, and all keys.
+    fs::write(
+        &full,
+        "\u{feff}# full config\n\
+\n\
+disk-type cloud_essd\n\
+disk-pl PL1\n\
+disk-capacity-gib 250\n\
+write-rate-mib 64\n\
+bind 0.0.0.0\n\
+port 7777\n\
+dir /tmp/xrc-data\n\
+log-dir stderr\n\
+log-level warning\n\
+log-format text\n\
+log-retention-days 0\n\
+active-expire-enabled on\n\
+active-expire-bucket-seconds 3600\n\
+active-expire-interval-seconds 3600\n\
+active-expire-cycle-budget-ms 1000\n\
+active-expire-max-deletes-per-cycle 500\n\
+requirepass my#secret pass\n\
+maxclients 2048\n\
+workers 8\n\
+xrockscache-profile false\n\
+http-enabled off\n\
+http-bind 127.0.0.1\n\
+http-port 9090\n",
+    )
+    .unwrap();
+    let cfg = Config::load(&full).unwrap();
+    assert_eq!(cfg.disk_pl, "pl1");
+    assert_eq!(cfg.disk_capacity_gib, 250);
+    assert_eq!(cfg.write_rate_mib, 64);
+    assert_eq!(cfg.bind, "0.0.0.0");
+    assert_eq!(cfg.port, 7777);
+    assert_eq!(cfg.dir, "/tmp/xrc-data");
+    assert_eq!(cfg.log_dir, "stderr");
+    assert_eq!(cfg.log_retention_days, 0);
+    assert!(cfg.active_expire_enabled);
+    assert_eq!(cfg.requirepass, "my#secret pass");
+    assert_eq!(cfg.maxclients, 2048);
+    assert_eq!(cfg.workers, 8);
+    assert!(!cfg.profile);
+    assert!(!cfg.http_enabled);
+    assert_eq!(cfg.http_port, 9090);
+
+    // Reject single-token line and invalid numeric/boolean values across all keys.
+    for (idx, bad) in [
+        "onlykey\n",
+        "disk-capacity-gib abc\n",
+        "port 0\n",
+        "port 65536\n",
+        "port abc\n",
+        "log-retention-days abc\n",
+        "active-expire-bucket-seconds 3601\n",
+        "active-expire-bucket-seconds abc\n",
+        "active-expire-interval-seconds 3601\n",
+        "active-expire-interval-seconds abc\n",
+        "active-expire-cycle-budget-ms 1001\n",
+        "active-expire-cycle-budget-ms abc\n",
+        "active-expire-max-deletes-per-cycle abc\n",
+        "maxclients 0\n",
+        "maxclients abc\n",
+        "workers 0\n",
+        "workers abc\n",
+        "http-enabled invalid\n",
+        "http-port 0\n",
+        "http-port 65536\n",
+        "http-port abc\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = dir.path().join(format!("edge_bad_{}.conf", idx));
+        fs::write(&p, bad).unwrap();
+        assert!(Config::load(&p).is_err(), "accepted {}", bad);
+    }
+}

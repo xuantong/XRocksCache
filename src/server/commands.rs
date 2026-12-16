@@ -586,3 +586,16 @@ fn format_err(err: &str) -> String {
         format!("ERR {}", err)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_err_prefixes_plain_messages() {
+        assert_eq!(format_err("ERR already"), "ERR already");
+        assert_eq!(format_err("WRONGPASS bad"), "WRONGPASS bad");
+        assert_eq!(format_err("NOAUTH req"), "NOAUTH req");
+        assert_eq!(format_err("raw failure"), "ERR raw failure");
+    }
+}

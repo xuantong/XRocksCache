@@ -294,3 +294,32 @@ pub fn parse_log_date(name: &str) -> Option<NaiveDate> {
     };
     NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_daily_rollover_cleanup_skips_dirs_and_remove_if_exists_err() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create a subdirectory inside log dir so cleanup_old hits the is_dir() continue branch.
+        let subdir = dir.path().join("xrockscache-2000-01-01.log");
+        fs::create_dir(&subdir).unwrap();
+        // remove_if_exists on a directory returns an error (not NotFound).
+        assert!(remove_if_exists(&subdir).is_err());
+
+        let mut writer = DailyRotateWriter::new(dir.path(), 2).unwrap();
+        writer.write_all(b"day1\n").unwrap();
+        // Simulate rotating to the next calendar day.
+        let tomorrow = Local::now().date_naive() + Duration::days(1);
+        writer.rotate_if_needed(tomorrow).unwrap();
+        assert_eq!(writer.current_date, tomorrow.format("%Y-%m-%d").to_string());
+        let tomorrow_file = dir
+            .path()
+            .join(format!("xrockscache-{}.log", tomorrow.format("%Y-%m-%d")));
+        assert!(tomorrow_file.exists());
+        // Writing again rotates cleanly back to Local::now() date.
+        writer.write_all(b"day2\n").unwrap();
+        writer.close().unwrap();
+    }
+}

@@ -1262,3 +1262,479 @@ fn main() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::net::TcpListener;
+
+    fn read_mock_resp_cmd(r: &mut BufReader<TcpStream>) -> io::Result<Option<Vec<Vec<u8>>>> {
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let n: usize = line
+            .trim()
+            .strip_prefix('*')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad array"))?
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad len"))?;
+        let mut args = Vec::with_capacity(n);
+        for _ in 0..n {
+            line.clear();
+            r.read_line(&mut line)?;
+            let sz: usize = line
+                .trim()
+                .strip_prefix('$')
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad bulk"))?
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad bulk len"))?;
+            let mut buf = vec![0u8; sz + 2];
+            std::io::Read::read_exact(r, &mut buf)?;
+            buf.truncate(sz);
+            args.push(buf);
+        }
+        Ok(Some(args))
+    }
+
+    fn spawn_mock_resp_server(
+        required_pass: Option<&'static str>,
+    ) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let st = Arc::clone(&store);
+                        let sc = Arc::clone(&stop_c);
+                        workers.push(thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut w = stream.try_clone().unwrap();
+                            let mut r = BufReader::new(stream);
+                            let mut authed = required_pass.is_none();
+                            while !sc.load(Ordering::Relaxed) {
+                                let args = match read_mock_resp_cmd(&mut r) {
+                                    Ok(Some(a)) => a,
+                                    Ok(None) => break,
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue
+                                    }
+                                    Err(_) => break,
+                                };
+                                let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                                match cmd.as_str() {
+                                    "AUTH" => {
+                                        if required_pass
+                                            .map(|p| {
+                                                args.get(1).map(|v| v.as_slice())
+                                                    == Some(p.as_bytes())
+                                            })
+                                            .unwrap_or(true)
+                                        {
+                                            authed = true;
+                                            let _ = w.write_all(b"+OK\r\n");
+                                        } else {
+                                            let _ = w.write_all(b"-WRONGPASS bad\r\n");
+                                        }
+                                    }
+                                    "SET" if authed => {
+                                        st.lock().unwrap().insert(args[1].clone(), args[2].clone());
+                                        let _ = w.write_all(b"+OK\r\n");
+                                    }
+                                    "GET" if authed => {
+                                        let val = st.lock().unwrap().get(&args[1]).cloned();
+                                        match val {
+                                            Some(v) => {
+                                                let _ = write!(w, "${}\r\n", v.len());
+                                                let _ = w.write_all(&v);
+                                                let _ = w.write_all(b"\r\n");
+                                            }
+                                            None => {
+                                                let _ = w.write_all(b"$-1\r\n");
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        let _ = w.write_all(b"-ERR denied\r\n");
+                                    }
+                                }
+                                let _ = w.flush();
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        (addr, stop, handle)
+    }
+
+    #[test]
+    fn test_parse_bytes_and_duration() {
+        assert_eq!(parse_bytes("1024").unwrap(), 1024);
+        assert_eq!(parse_bytes("1B").unwrap(), 1);
+        assert_eq!(parse_bytes("2KB").unwrap(), 2000);
+        assert_eq!(parse_bytes("2KiB").unwrap(), 2048);
+        assert_eq!(parse_bytes("3MB").unwrap(), 3_000_000);
+        assert_eq!(parse_bytes("1MiB").unwrap(), 1_048_576);
+        assert_eq!(parse_bytes("1GB").unwrap(), 1_000_000_000);
+        assert_eq!(parse_bytes("1GiB").unwrap(), 1 << 30);
+        assert_eq!(parse_bytes("1TB").unwrap(), 1_000_000_000_000);
+        assert_eq!(parse_bytes("1TiB").unwrap(), 1i64 << 40);
+        assert!(parse_bytes("").is_err());
+        assert!(parse_bytes("-5").is_err());
+        assert!(parse_bytes("-1KiB").is_err());
+        assert!(parse_bytes("abc").is_err());
+        assert!(parse_bytes("abcKiB").is_err());
+
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("0s").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("100ns").unwrap(), Duration::from_nanos(100));
+        assert_eq!(parse_duration("50us").unwrap(), Duration::from_micros(50));
+        assert_eq!(parse_duration("50µs").unwrap(), Duration::from_micros(50));
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2s").unwrap(), Duration::from_secs(2));
+        assert_eq!(
+            parse_duration("1h30m15s").unwrap(),
+            Duration::from_secs(3600 + 1800 + 15)
+        );
+        assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("10d").is_err());
+        assert!(parse_duration("10").is_err());
+    }
+
+    #[test]
+    fn test_histogram_zipf_and_helpers() {
+        let mut empty = LatencyHistogram::default();
+        assert_eq!(empty.percentile(0.5), Duration::ZERO);
+        assert_eq!(empty.summary().count, 0);
+
+        let mut h1 = LatencyHistogram::default();
+        for ms in [1, 2, 5, 10, 50, 100] {
+            h1.record(Duration::from_millis(ms));
+        }
+        let mut h2 = LatencyHistogram::default();
+        h2.record(Duration::from_millis(200));
+        h1.merge(&h2);
+        let s = h1.summary();
+        assert_eq!(s.count, 7);
+        assert!(s.p50_ms >= 5.0 && s.p99_ms >= 100.0 && s.max_ms >= 200.0);
+        assert!(empty.percentile(0.99) == Duration::ZERO);
+        empty.merge(&h1);
+        assert_eq!(empty.count, 7);
+
+        let z = Zipf::new(1.2, 1.0, 999);
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..200 {
+            let v = z.sample(&mut rng);
+            assert!(v <= 999);
+        }
+
+        let pool_rand = make_value_pool(64, 4, "random", 1);
+        assert_eq!(pool_rand.len(), 4);
+        assert_eq!(pool_rand[0].len(), 64);
+        let pool_rep = make_value_pool(16, 3, "repeated", 1);
+        assert_eq!(pool_rep[0], vec![b'a'; 16]);
+        assert_eq!(pool_rep[1], vec![b'b'; 16]);
+
+        assert_eq!(make_key("p:", 6, 42), b"p:000042");
+        assert_eq!(hit_ratio(0, 0), 0.0);
+        assert!((hit_ratio(10, 2) - 0.8).abs() < 1e-9);
+        assert!((duration_ms(Duration::from_millis(5)) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_resp_wire_codecs_and_flag_validation() {
+        let mut wire = Vec::new();
+        write_resp_command(&mut wire, &[b"SET", b"k", b"v"]).unwrap();
+        assert_eq!(wire, b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+
+        assert!(!read_resp_reply(&mut Cursor::new(b"+OK\r\n")).unwrap());
+        assert!(!read_resp_reply(&mut Cursor::new(b":42\r\n")).unwrap());
+        assert!(!read_resp_reply(&mut Cursor::new(b"$3\r\nabc\r\n")).unwrap());
+        assert!(read_resp_reply(&mut Cursor::new(b"$-1\r\n")).unwrap());
+        assert!(read_resp_reply(&mut Cursor::new(b"-ERR boom\r\n")).is_err());
+        assert!(read_resp_reply(&mut Cursor::new(b"$bad\r\n")).is_err());
+        assert!(read_resp_reply(&mut Cursor::new(b"?weird\r\n")).is_err());
+        assert!(read_resp_reply(&mut Cursor::new(b"+bad")).is_err());
+
+        let args = vec![
+            "-addr=127.0.0.1:6666".to_string(),
+            "-keys".to_string(),
+            "100".to_string(),
+            "-dataset-size".to_string(),
+            "1MiB".to_string(),
+            "-value-size=256B".to_string(),
+            "-value-pattern=repeated".to_string(),
+            "-value-pool=8".to_string(),
+            "-seed=9".to_string(),
+            "-clients=2".to_string(),
+            "-timeout=2s".to_string(),
+            "-ttl=10s".to_string(),
+            "-prefix=t:".to_string(),
+            "-key-width=8".to_string(),
+            "-start-key=5".to_string(),
+            "-password=pw".to_string(),
+            "-output=out.json".to_string(),
+        ];
+        let mut opts = CommonOptions::default();
+        let mut idx = 0;
+        while idx < args.len() {
+            let (flag, val) = next_flag_value(&args, &mut idx).unwrap();
+            assert!(parse_common_flag(&flag, &val, &mut opts).unwrap());
+        }
+        assert_eq!(validate_common(&opts).unwrap(), (100, 256));
+
+        let mut bad_idx = 0;
+        assert!(next_flag_value(&["-keys".to_string()], &mut bad_idx).is_err());
+        assert!(!parse_common_flag("unknown", "1", &mut opts).unwrap());
+
+        // Validation error branches
+        let mut bad = opts.clone();
+        bad.clients = 0;
+        assert!(validate_common(&bad).is_err());
+        let mut bad = opts.clone();
+        bad.start_key = -1;
+        assert!(validate_common(&bad).is_err());
+        let mut bad = opts.clone();
+        bad.value_size = "0".to_string();
+        assert!(validate_common(&bad).is_err());
+        let mut bad = opts.clone();
+        bad.keys = 0;
+        bad.dataset_size = String::new();
+        assert!(validate_common(&bad).is_err());
+        let mut bad = opts.clone();
+        bad.keys = 0;
+        bad.dataset_size = "1KiB".to_string();
+        bad.value_size = "256B".to_string();
+        assert_eq!(validate_common(&bad).unwrap(), (4, 256));
+        let mut bad = opts.clone();
+        bad.value_pattern = "invalid".to_string();
+        assert!(validate_common(&bad).is_err());
+    }
+
+    #[test]
+    fn test_run_load_and_workload_end_to_end() {
+        let (addr, stop, srv_handle) = spawn_mock_resp_server(Some("secret"));
+        let out_dir = env::temp_dir().join(format!("xrcbench_test_{}", std::process::id()));
+        let load_out = out_dir.join("load.json");
+        let run_out = out_dir.join("run.json");
+        let run_zipf_out = out_dir.join("run_zipf.json");
+
+        // 1. Load with AUTH, TTL, pipeline, and file output
+        let load_args: Vec<String> = [
+            "-addr",
+            &addr,
+            "-password",
+            "secret",
+            "-keys",
+            "40",
+            "-value-size",
+            "128B",
+            "-value-pool",
+            "4",
+            "-clients",
+            "2",
+            "-pipeline",
+            "8",
+            "-ttl",
+            "30s",
+            "-progress-interval",
+            "0s",
+            "-output",
+            load_out.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_load(&load_args).unwrap();
+        let load_json = fs::read_to_string(&load_out).unwrap();
+        assert!(load_json.contains("\"loaded_keys\": 40"));
+
+        // 2. Run uniform workload with target-qps and warmup
+        let run_args: Vec<String> = [
+            "-addr",
+            &addr,
+            "-password",
+            "secret",
+            "-keys",
+            "50",
+            "-value-size",
+            "128B",
+            "-value-pool",
+            "4",
+            "-clients",
+            "2",
+            "-read-ratio",
+            "70",
+            "-distribution",
+            "uniform",
+            "-target-qps",
+            "200",
+            "-warmup",
+            "50ms",
+            "-duration",
+            "200ms",
+            "-report-interval",
+            "100ms",
+            "-ttl",
+            "30s",
+            "-output",
+            run_out.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_workload(&run_args).unwrap();
+        let run_json = fs::read_to_string(&run_out).unwrap();
+        assert!(run_json.contains("\"mode\": \"run\""));
+        assert!(run_json.contains("\"errors\": 0"));
+
+        // 3. Run zipfian full-speed workload (target-qps=0, ttl=0)
+        let run_zipf_args: Vec<String> = [
+            "-addr",
+            &addr,
+            "-password",
+            "secret",
+            "-keys",
+            "40",
+            "-value-size",
+            "128B",
+            "-value-pool",
+            "4",
+            "-clients",
+            "2",
+            "-read-ratio",
+            "80",
+            "-distribution",
+            "zipfian",
+            "-zipf-s",
+            "1.2",
+            "-zipf-v",
+            "1.0",
+            "-target-qps",
+            "0",
+            "-warmup",
+            "0s",
+            "-duration",
+            "150ms",
+            "-report-interval",
+            "100ms",
+            "-output",
+            run_zipf_out.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_workload(&run_zipf_args).unwrap();
+        let zipf_json = fs::read_to_string(&run_zipf_out).unwrap();
+        assert!(zipf_json.contains("\"distribution\": \"zipfian\""));
+
+        // 4. Error branches for run_load & run_workload
+        assert!(run_load(&["-keys=10".to_string(), "-pipeline=0".to_string()]).is_err());
+        assert!(run_load(&["-bogus=1".to_string()]).is_err());
+        assert!(run_workload(&["-bogus=1".to_string()]).is_err());
+        assert!(run_workload(&["-keys=10".to_string(), "-duration=0s".to_string()]).is_err());
+        assert!(run_workload(&["-keys=10".to_string(), "-read-ratio=101".to_string()]).is_err());
+        assert!(
+            run_workload(&["-keys=10".to_string(), "-distribution=gauss".to_string()]).is_err()
+        );
+        assert!(run_workload(&[
+            "-keys=10".to_string(),
+            "-distribution=zipfian".to_string(),
+            "-zipf-s=1.0".to_string()
+        ])
+        .is_err());
+        assert!(run_workload(&["-keys=10".to_string(), "-target-qps=-1".to_string()]).is_err());
+
+        // Wrong password fails load
+        assert!(run_load(&[
+            format!("-addr={}", addr),
+            "-password=wrong".to_string(),
+            "-keys=2".to_string(),
+            "-clients=1".to_string(),
+            "-progress-interval=0s".to_string(),
+        ])
+        .is_err());
+
+        // Load without TTL (no PX branch), with progress ticker active and stdout JSON output
+        let load_no_ttl: Vec<String> = [
+            "-addr",
+            &addr,
+            "-password",
+            "secret",
+            "-keys",
+            "20",
+            "-value-size",
+            "64B",
+            "-value-pool",
+            "2",
+            "-clients",
+            "1",
+            "-pipeline",
+            "4",
+            "-ttl",
+            "0s",
+            "-progress-interval",
+            "20ms",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_load(&load_no_ttl).unwrap();
+
+        // Exercise usage() and workload error handling when server is unreachable
+        usage();
+        let unreachable_args: Vec<String> = [
+            "-addr",
+            "127.0.0.1:1",
+            "-keys",
+            "10",
+            "-value-size",
+            "64B",
+            "-value-pool",
+            "2",
+            "-clients",
+            "1",
+            "-timeout",
+            "50ms",
+            "-warmup",
+            "30ms",
+            "-duration",
+            "120ms",
+            "-report-interval",
+            "60ms",
+            "-output",
+            out_dir.join("err_run.json").to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_workload(&unreachable_args).unwrap();
+        let err_json = fs::read_to_string(out_dir.join("err_run.json")).unwrap();
+        assert!(!err_json.contains("\"errors\": 0"));
+
+        let _ = fs::remove_dir_all(&out_dir);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+    }
+}

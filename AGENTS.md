@@ -1,6 +1,6 @@
 # XRocksCache 智能体协作指南
 
-本分支已全量切换为 Rust 实现。切换前的 C++ 精简版保存在本地 Git tag `release_tag_cpp_baseline_20260907`，Go 版本保存在 `master` 分支。
+本仓库已全量切换为 Rust 实现。切换前的 C++ 精简版保存在本地 Git tag `release_tag_cpp_baseline_20260907`，Go 版本保存在 Git tag `go_tag`。
 
 ## 项目边界
 

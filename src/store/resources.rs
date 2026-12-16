@@ -1,16 +1,30 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Constrains detected host memory and CPU count using cgroup v1/v2 limits when running on Linux.
 /// On non-Linux hosts or bare-metal environments without cgroup limits, returns the input values unchanged.
-pub fn constrain_resources(mut memory: u64, mut cpus: usize) -> (u64, usize) {
+pub fn constrain_resources(memory: u64, cpus: usize) -> (u64, usize) {
+    constrain_resources_with_paths(
+        memory,
+        cpus,
+        Path::new("/sys/fs/cgroup"),
+        Path::new("/proc/self/cgroup"),
+    )
+}
+
+fn constrain_resources_with_paths(
+    mut memory: u64,
+    mut cpus: usize,
+    cgroup_root: &Path,
+    proc_cgroup: &Path,
+) -> (u64, usize) {
     let mut roots = vec![
-        PathBuf::from("/sys/fs/cgroup"),
-        PathBuf::from("/sys/fs/cgroup/memory"),
-        PathBuf::from("/sys/fs/cgroup/cpu"),
+        cgroup_root.to_path_buf(),
+        cgroup_root.join("memory"),
+        cgroup_root.join("cpu"),
     ];
 
-    if let Ok(data) = fs::read_to_string("/proc/self/cgroup") {
+    if let Ok(data) = fs::read_to_string(proc_cgroup) {
         for line in data.lines() {
             let mut parts = line.splitn(3, ':');
             let _id = parts.next();
@@ -23,11 +37,11 @@ pub fn constrain_resources(mut memory: u64, mut cpus: usize) -> (u64, usize) {
                 None => continue,
             };
             if controllers.is_empty() {
-                roots.push(Path::new("/sys/fs/cgroup").join(rel_path));
+                roots.push(cgroup_root.join(rel_path));
             }
             for controller in controllers.split(',') {
                 if controller == "memory" || controller == "cpu" {
-                    roots.push(Path::new("/sys/fs/cgroup").join(controller).join(rel_path));
+                    roots.push(cgroup_root.join(controller).join(rel_path));
                 }
             }
         }
@@ -35,7 +49,7 @@ pub fn constrain_resources(mut memory: u64, mut cpus: usize) -> (u64, usize) {
 
     for root in roots {
         let mut dir = root.as_path();
-        while dir.starts_with("/sys/fs/cgroup") {
+        while dir.starts_with(cgroup_root) {
             for name in ["memory.max", "memory.limit_in_bytes"] {
                 if let Ok(text) = fs::read_to_string(dir.join(name)) {
                     if let Ok(value) = text.trim().parse::<u64>() {
@@ -77,4 +91,49 @@ pub fn constrain_resources(mut memory: u64, mut cpus: usize) -> (u64, usize) {
     }
 
     (memory, cpus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_constrain_resources_cgroup_v2_and_v1() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // cgroup v2 nested path
+        let cg2 = tmp.path().join("cg2");
+        let pod_dir = cg2.join("kubepods/pod1");
+        fs::create_dir_all(&pod_dir).unwrap();
+        fs::write(pod_dir.join("memory.max"), "4294967296\n").unwrap();
+        fs::write(pod_dir.join("cpu.max"), "250000 100000\n").unwrap();
+        let proc_cg2 = tmp.path().join("proc_cg2");
+        fs::write(&proc_cg2, "malformed_line\n0::/kubepods/pod1\n").unwrap();
+
+        let (mem, cpus) =
+            constrain_resources_with_paths(16 * 1024 * 1024 * 1024, 16, &cg2, &proc_cg2);
+        assert_eq!(mem, 4294967296);
+        assert_eq!(cpus, 3); // ceil(250000 / 100000)
+
+        // cgroup v1 separate memory & cpu controllers
+        let cg1 = tmp.path().join("cg1");
+        let mem_dir = cg1.join("memory/docker/abc");
+        let cpu_dir = cg1.join("cpu/docker/abc");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(&cpu_dir).unwrap();
+        fs::write(mem_dir.join("memory.limit_in_bytes"), "2147483648\n").unwrap();
+        fs::write(cpu_dir.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        fs::write(cpu_dir.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        let proc_cg1 = tmp.path().join("proc_cg1");
+        fs::write(
+            &proc_cg1,
+            "1:memory:/docker/abc\n2:cpu:/docker/abc\n3:onlytwo\n",
+        )
+        .unwrap();
+
+        let (mem1, cpus1) =
+            constrain_resources_with_paths(8 * 1024 * 1024 * 1024, 8, &cg1, &proc_cg1);
+        assert_eq!(mem1, 2147483648);
+        assert_eq!(cpus1, 2);
+    }
 }

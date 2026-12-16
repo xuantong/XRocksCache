@@ -191,3 +191,36 @@ fn round_up_power_of_two(v: u64) -> u64 {
         p << 1
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tuning_helpers_and_dir_size() {
+        assert_eq!(round_down_power_of_two(0), 0);
+        assert_eq!(round_down_power_of_two(100), 64);
+        assert_eq!(round_up_power_of_two(0), 1);
+        assert_eq!(round_up_power_of_two(1), 1);
+        assert_eq!(round_up_power_of_two(64), 64);
+        assert_eq!(round_up_power_of_two(65), 128);
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("rocksdb/sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(dir.path().join("rocksdb/a.sst"), vec![0u8; 100]).unwrap();
+        fs::write(nested.join("b.blob"), vec![0u8; 250]).unwrap();
+
+        let profile = detect_resource_profile(dir.path());
+        assert_eq!(profile.disk_used_bytes, 350);
+
+        let custom = build_rocksdb_tuning(ResourceProfile {
+            cpu_cores: 8,
+            memory_bytes: 16 * GIB,
+            disk_free_bytes: 200 * GIB,
+            disk_used_bytes: 0,
+            disk_budget_bytes: 50 * GIB,
+        });
+        assert_eq!(custom.disk_budget_bytes, 50 * GIB);
+    }
+}

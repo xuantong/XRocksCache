@@ -51,3 +51,23 @@ impl WriteLimiter {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_write_limiter_queue_exceeds_one_second() {
+        let limiter = Arc::new(WriteLimiter::new(10_000));
+        // Reserve 0.7s on thread 1, then immediately try to reserve another 0.7s on main thread -> >1s rejected.
+        let l1 = Arc::clone(&limiter);
+        let t = std::thread::spawn(move || l1.wait(7_000));
+        std::thread::sleep(Duration::from_millis(20));
+        let second = limiter.wait(7_000);
+        let first = t.join().unwrap();
+        // Exactly one succeeds and the queued overflow rejects with write rate limit exceeded.
+        assert!(first.is_ok() || second.is_ok());
+        assert!(first.is_err() || second.is_err());
+    }
+}

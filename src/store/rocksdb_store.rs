@@ -1051,3 +1051,112 @@ fn walk_dir_usage(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_disk_watermarks_warn_slowdown_reject_and_log_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let warn_b = store.tuning.disk_warn_watermark_bytes;
+        let slow_b = store.tuning.disk_slowdown_watermark_bytes;
+        let rej_b = store.tuning.disk_reject_watermark_bytes;
+        let reserve = store.tuning.disk_reserve_bytes;
+
+        // Helper to inject disk_state deterministically
+        let set_state = |usage: u64, free: u64, failed: bool| {
+            let mut ds = store.disk_state.lock().unwrap();
+            ds.cached_usage_bytes = usage;
+            ds.cached_free_bytes = free;
+            ds.sample_failed = failed;
+            ds.checked_at = Some(Instant::now());
+        };
+
+        // Warn level (also exercise dedup branch on second call)
+        set_state(warn_b, reserve.saturating_add(1024), false);
+        assert_eq!(store.current_disk_watermark().1, "warn");
+        assert!(store.ensure_disk_write_allowed().is_ok());
+        assert!(store.ensure_disk_write_allowed().is_ok());
+
+        // Slowdown level (adds 5ms sleep, still allowed)
+        set_state(slow_b, reserve.saturating_add(1024), false);
+        assert_eq!(store.current_disk_watermark().1, "slowdown");
+        assert!(store.ensure_disk_write_allowed().is_ok());
+
+        // Reject by usage watermark
+        set_state(rej_b, reserve.saturating_add(1024), false);
+        assert_eq!(store.current_disk_watermark().1, "reject");
+        assert!(store.ensure_disk_write_allowed().is_err());
+
+        // Reject by free-space reserve / sample_failed
+        set_state(0, reserve, false);
+        assert_eq!(store.current_disk_watermark().1, "reject");
+        set_state(0, reserve.saturating_add(1024), true);
+        assert_eq!(store.current_disk_watermark().1, "reject");
+
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn test_disk_stop_signal_walk_dir_and_custom_tuning() {
+        // DiskStopSignal already stopped returns immediately.
+        let sig = DiskStopSignal::new();
+        sig.signal();
+        assert!(sig.wait_timeout(Duration::from_secs(5)));
+
+        // walk_dir_usage with nested subdir, zero-byte file, .sst, .blob, and missing dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(tmp.path().join("empty.sst"), b"").unwrap();
+        fs::write(tmp.path().join("a.sst"), b"12345").unwrap();
+        fs::write(sub.join("b.blob"), b"1234567890").unwrap();
+        let state = Arc::new(Mutex::new(DiskState::default()));
+        refresh_disk_usage(tmp.path(), &state);
+        assert_eq!(state.lock().unwrap().cached_usage_bytes, 15);
+
+        let mut total = 0;
+        let mut failed = false;
+        let mut oldest = None;
+        walk_dir_usage(
+            &tmp.path().join("does_not_exist"),
+            &mut total,
+            &mut failed,
+            &mut oldest,
+        );
+        assert!(!failed);
+
+        // Open with explicit custom tuning and exercise no-TTL compaction filter Keep path + delete_raw empty key.
+        let dir2 = tempfile::tempdir().unwrap();
+        let tuning = build_rocksdb_tuning(detect_resource_profile(dir2.path()));
+        let store = Store::open_with_options(
+            dir2.path(),
+            StoreOptions {
+                write_rate_mib: 50,
+                tuning: Some(tuning),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .set(
+                b"perm",
+                b"value",
+                SetOptions {
+                    ttl: Some(Duration::ZERO),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.flush().unwrap();
+        store.compact_range(None, None).unwrap();
+        assert_eq!(store.get(b"perm").as_deref(), Some(b"value".as_slice()));
+
+        // Wait >1.05s so background xrc-disk-sampler thread runs at least one tick.
+        thread::sleep(Duration::from_millis(1100));
+        store.close().unwrap();
+    }
+}

@@ -508,6 +508,70 @@ mod tests {
         assert!(!matches_any_key(&keys, "gamma"));
     }
 
+    #[test]
+    fn test_parse_http_api_keys_env_and_auth_header_edges() {
+        // Test env var parsing for both HTTP_API_KEYS and XROCKSCACHE_HTTP_API_KEYS
+        std::env::set_var("HTTP_API_KEYS", " k1 , , k2 ");
+        std::env::remove_var("XROCKSCACHE_HTTP_API_KEYS");
+        assert_eq!(
+            parse_http_api_keys(),
+            vec!["k1".to_string(), "k2".to_string()]
+        );
+
+        std::env::set_var("HTTP_API_KEYS", "   ");
+        std::env::set_var("XROCKSCACHE_HTTP_API_KEYS", "alt-1,alt-2");
+        assert_eq!(
+            parse_http_api_keys(),
+            vec!["alt-1".to_string(), "alt-2".to_string()]
+        );
+
+        std::env::remove_var("HTTP_API_KEYS");
+        std::env::remove_var("XROCKSCACHE_HTTP_API_KEYS");
+        assert!(parse_http_api_keys().is_empty());
+
+        // Direct check_auth edge cases: empty Bearer token, Basic scheme, X-API-Key, api_key
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let state = HttpApiState {
+            store,
+            auth_keys: Arc::new(vec!["valid-key".to_string()]),
+            concurrency_limit: Arc::new(Semaphore::new(4)),
+            request_timeout: Duration::from_secs(5),
+        };
+        let empty_params = HashMap::new();
+
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer   ".parse().unwrap());
+        assert_eq!(
+            check_auth(&state, &h, &empty_params, "/get")
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert_eq!(
+            check_auth(&state, &h2, &empty_params, "/get")
+                .unwrap_err()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut h3 = HeaderMap::new();
+        h3.insert("x-api-key", "valid-key".parse().unwrap());
+        assert!(check_auth(&state, &h3, &empty_params, "/get").is_ok());
+
+        let mut p = HashMap::new();
+        p.insert("api_key".to_string(), "wrong".to_string());
+        assert_eq!(
+            check_auth(&state, &HeaderMap::new(), &p, "/ttl")
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn test_http_guard_middleware_timeout_and_concurrency_limit() {
         let dir = tempfile::tempdir().unwrap();

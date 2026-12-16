@@ -242,3 +242,111 @@ fn test_invalid_params_do_not_consume_write_budget() {
 
     store.close().unwrap();
 }
+
+#[test]
+fn test_store_edge_cases_decode_tuning_and_write_limiter() {
+    // decode_value corruption errors
+    assert!(decode_value(b"short", 0).is_err());
+    let mut bad_magic = encode_value(b"a", 0);
+    bad_magic[0] = b'Z';
+    assert!(decode_value(&bad_magic, 0).is_err());
+    let mut bad_ver = encode_value(b"a", 0);
+    bad_ver[4] = 99;
+    assert!(decode_value(&bad_ver, 0).is_err());
+    let mut bad_len = encode_value(b"ab", 0);
+    bad_len.pop();
+    assert!(decode_value(&bad_len, 0).is_err());
+
+    // Zero/unknown profile fields & Display impl
+    let t = build_rocksdb_tuning(ResourceProfile::default());
+    assert!(t.auto_tuned);
+    assert!(t.to_string().contains("compression=lz4"));
+
+    // WriteLimiter queue > 1s rejection
+    let limiter = WriteLimiter::new(1000);
+    assert_eq!(limiter.bytes_per_second(), 1000);
+    // Zero-rate limiter rejects
+    assert!(WriteLimiter::new(0).wait(10).is_err());
+    assert!(limiter.wait(600).is_ok());
+
+    // Invalid write_rate_mib on open
+    let dir = tempdir().unwrap();
+    assert!(Store::open_with_options(
+        dir.path(),
+        StoreOptions {
+            write_rate_mib: 2048,
+            ..Default::default()
+        }
+    )
+    .is_err());
+
+    let store = Store::open(dir.path()).unwrap();
+
+    // SET XX on missing key returns (None, false)
+    let (old, stored) = store
+        .set(
+            b"absent",
+            b"val",
+            SetOptions {
+                mode: SetMode::XX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(old.is_none());
+    assert!(!stored);
+
+    // KEEPTTL preserves existing expiration
+    store
+        .set(
+            b"keep",
+            b"v1",
+            SetOptions {
+                ttl: Some(Duration::from_secs(300)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .set(
+            b"keep",
+            b"v2",
+            SetOptions {
+                keep_ttl: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (rem, exists, has_ttl) = store.ttl(b"keep");
+    assert!(exists && has_ttl && rem <= Duration::from_secs(300) && rem > Duration::from_secs(200));
+
+    // DBSIZE works while open and returns 0 after close
+    let _ = store.dbsize();
+
+    // MGET > 16MiB response cap
+    let big_val = vec![b'z'; 4 * 1024 * 1024];
+    for i in 0..5 {
+        let k = format!("big{}", i);
+        store
+            .set(k.as_bytes(), &big_val, SetOptions::default())
+            .unwrap();
+    }
+    let mget_err = store.mget(&[b"big0", b"big1", b"big2", b"big3", b"big4"]);
+    assert!(mget_err.is_err());
+
+    // INCR overflow
+    store
+        .set(
+            b"max_i64",
+            i64::MAX.to_string().as_bytes(),
+            SetOptions::default(),
+        )
+        .unwrap();
+    assert!(store.incr_by(b"max_i64", 1).is_err());
+
+    store.close().unwrap();
+    assert_eq!(store.dbsize(), 0);
+    assert!(store.stats().is_empty());
+    assert!(store.flush().is_err());
+    assert!(store.compact_range(None, None).is_err());
+}

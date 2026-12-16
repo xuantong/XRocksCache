@@ -1,10 +1,16 @@
 # XRocksCache
 
-XRocksCache is a lightweight, single-node, Redis RESP-compatible String K/V cache service implemented in Rust. The current production baseline is Alibaba Cloud `cloud_essd / PL1`, with 4C8G and a 100GiB data disk as the first validation target. PL0 is outside the supported production scope.
+XRocksCache is an **ultra-low-cost, high-speed disk-backed read cache** (single-node, Redis RESP-compatible String K/V, implemented in Rust), designed primarily for **read-heavy workloads whose working set exceeds RAM**. The current production baseline is Alibaba Cloud `cloud_essd / PL1`, with 4C8G and a 100GiB data disk as the first validation target. PL0 is outside the supported production scope.
 
 The production storage path uses RocksDB. XRocksCache delegates WAL, memtables, SST files, blob files, compaction, and blob GC to RocksDB instead of implementing its own segment, SST, or blob file format.
 
 Chinese documentation is available in [README.md](README.md).
+
+## Positioning and scope
+
+- **Core focus**: An ultra-low-cost, high-speed disk read cache for read-heavy workloads (e.g. 95%+ reads or read-only cache tiers), serving tens to ~100 GiB of cached data (including large values up to 5MiB) on modest 2C4G/4C8G nodes instead of expensive high-memory Redis instances.
+- **Read-first design**: Relies on RocksDB Block Cache, Bloom Filters, BlobDB (automatic KV separation for values >= 16KiB), and an optional read-only HTTP API to keep point and batch reads fast and predictable.
+- **Write-path scope**: **High-throughput or write-heavy workloads are not the primary target of this project.** Writes are intentionally bounded by `write-rate-mib` rate limiting and disk watermarks (`warn` / `slowdown` / `reject`) to protect read latency and prevent disk exhaustion.
 
 ## Current features
 
@@ -15,6 +21,27 @@ Chinese documentation is available in [README.md](README.md).
 - Limits: key <= 512KiB, value <= 5MiB, write TTL <= 15 days
 - Expiration semantics: the read path guarantees expired keys are invisible; the RocksDB compaction filter performs delayed physical cleanup
 - Configuration strategy: the main config keeps business-facing settings, while RocksDB internals are derived automatically from CPU, memory, and data-disk free space
+
+## Alibaba Cloud ESSD IOPS specs and recommended settings
+
+Alibaba Cloud `cloud_essd / PL1` performance scales linearly with provisioned disk capacity (official formulas):
+- **Single-disk IOPS**: `min(1800 + 50 × capacity_GiB, 50000)`
+- **Single-disk throughput**: `min(120 + 0.5 × capacity_GiB, 350)` MB/s
+
+Because XRocksCache is a read-first cache, keep foreground `write-rate-mib` around **20%–25%** of single-disk throughput so ample IOPS and bandwidth remain available for cold reads and background RocksDB compaction / Blob GC (see [write rate & IOPS parameter guide](docs/write-rate_EN.md)):
+
+| Disk capacity (`disk-capacity-gib`) | ESSD PL1 IOPS | ESSD PL1 throughput | Recommended `write-rate-mib` | Recommended `workers` | Notes |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| **100 GiB** (default baseline) | 6,800 IOPS | 170 MB/s | **35** (default) | 2 (2C4G) / 4 (4C8G) | 4C8G production validation baseline |
+| **200 GiB** | 11,800 IOPS | 220 MB/s | **45 – 50** | 4 (4C8G) | >10k IOPS; much stronger cold-read headroom |
+| **300 GiB** | 16,800 IOPS | 270 MB/s | **60** | 4 – 8 | Suited for higher cold-read ratios or 64KiB–256KiB values |
+| **500 GiB** | 26,800 IOPS | 350 MB/s (PL1 cap) | **70 – 80** | 8 (8C16G) | Hits PL1 throughput cap (350 MB/s from 460 GiB) |
+| **1,000 GiB** | 50,000 IOPS (PL1 cap) | 350 MB/s (PL1 cap) | **80 – 100** | 8 – 16 | Hits both PL1 IOPS (from 964 GiB) and throughput caps |
+
+> Notes:
+> - Effective disk performance is `min(disk spec cap, ECS instance storage IOPS/bandwidth cap)`. Always verify the ECS instance family's storage bandwidth limit when sizing low-cost nodes.
+> - `PL0` (only 3,000 IOPS / 125 MB/s at 100 GiB) cannot sustain tail latency under concurrent cold reads and compaction and is intentionally rejected.
+> - Higher tiers (`PL2` from 461 GiB up to 100k IOPS, `PL3` from 1,261 GiB up to 1M IOPS, or ESSD AutoPL provisioned IOPS) require separate validation on the target disk spec.
 
 ## Build
 
@@ -47,4 +74,4 @@ redis-cli -p 6666 GET hello
 ## Historical baselines
 
 - The minimal C++ version is preserved in the local Git tag `release_tag_cpp_baseline_20260907`
-- The Go version is preserved on the `master` branch
+- The Go version is preserved in Git tag `go_tag`
