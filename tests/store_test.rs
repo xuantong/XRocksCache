@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use xrockscache::store::tuning::{GIB, MIB};
 use xrockscache::store::{
-    build_rocksdb_tuning, decode_value, encode_value, ResourceProfile, SetMode, SetOptions, Store,
-    StoreOptions, WriteLimiter, MAX_KEY_BYTES, MAX_TTL, MAX_VALUE_BYTES,
+    build_rocksdb_tuning, decode_value, encode_value, glob_match, ResourceProfile, SetMode,
+    SetOptions, Store, StoreOptions, WriteLimiter, MAX_KEY_BYTES, MAX_TTL, MAX_VALUE_BYTES,
 };
 
 #[test]
@@ -515,4 +515,105 @@ fn test_multi_db_isolation_lazy_open_and_persistence() {
     assert!(st.db_keys.contains_key("db0"));
     assert!(st.db_keys.contains_key("db1"));
     reopened.close().unwrap();
+}
+
+#[test]
+fn test_glob_match_and_store_scan_strlen() {
+    assert!(glob_match(b"*", b"anything"));
+    assert!(glob_match(b"user:*", b"user:123"));
+    assert!(!glob_match(b"user:*", b"order:123"));
+    assert!(glob_match(b"k?", b"k1"));
+    assert!(!glob_match(b"k?", b"k12"));
+    assert!(glob_match(b"h[ae]llo", b"hello"));
+    assert!(!glob_match(b"h[ae]llo", b"hillo"));
+    assert!(glob_match(b"h[^e]llo", b"hallo"));
+    assert!(!glob_match(b"h[^e]llo", b"hello"));
+    assert!(glob_match(b"v[0-9]", b"v7"));
+    assert!(!glob_match(b"v[0-9]", b"va"));
+    assert!(glob_match(b"a\\*b", b"a*b"));
+    assert!(!glob_match(b"a\\*b", b"axxb"));
+    assert!(glob_match(b"bad[", b"bad["));
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_with_options(
+        dir.path(),
+        StoreOptions {
+            databases: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for i in 0..12 {
+        let k = format!("user:{:02}", i);
+        store
+            .set_in_db(0, k.as_bytes(), b"val", SetOptions::default())
+            .unwrap();
+    }
+    store
+        .set_in_db(0, b"order:01", b"12345", SetOptions::default())
+        .unwrap();
+    store
+        .set_in_db(
+            0,
+            b"user:expired",
+            b"gone",
+            SetOptions {
+                ttl: Some(Duration::from_millis(60)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .set_in_db(1, b"user:db1", b"isolated", SetOptions::default())
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(90));
+
+    // STRLEN checks live record length, expired/missing/unopened DB return 0
+    assert_eq!(store.strlen_in_db(0, b"order:01").unwrap(), 5);
+    assert_eq!(store.strlen_in_db(0, b"user:expired").unwrap(), 0);
+    assert_eq!(store.strlen_in_db(0, b"missing").unwrap(), 0);
+    assert_eq!(store.strlen_in_db(2, b"anything").unwrap(), 0);
+    assert_eq!(store.strlen_in_db(1, b"user:db1").unwrap(), 8);
+    assert!(store.strlen_in_db(99, b"k").is_err());
+
+    // Paginated SCAN across all live keys in db0 (COUNT=5)
+    let mut cursor = 0u64;
+    let mut collected: Vec<String> = Vec::new();
+    loop {
+        let (next, batch) = store.scan_in_db(0, cursor, None, 5).unwrap();
+        for k in batch {
+            collected.push(String::from_utf8(k).unwrap());
+        }
+        cursor = next;
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(collected.len(), 13); // 12 user:* + 1 order:01, excluding expired & db1
+    assert!(!collected.contains(&"user:expired".to_string()));
+    assert!(!collected.contains(&"user:db1".to_string()));
+
+    // Prefix-optimized MATCH SCAN in db0
+    let (next, users) = store.scan_in_db(0, 0, Some(b"user:*"), 100).unwrap();
+    assert_eq!(next, 0);
+    assert_eq!(users.len(), 12);
+
+    // Wildcard MATCH without literal prefix
+    let (next, ends_01) = store.scan_in_db(0, 0, Some(b"*:01"), 100).unwrap();
+    assert_eq!(next, 0);
+    assert_eq!(ends_01.len(), 2); // order:01 and user:01
+
+    // Unopened DB returns (0, []) without error; invalid cursor returns (0, [])
+    assert_eq!(store.scan_in_db(2, 0, None, 10).unwrap(), (0, Vec::new()));
+    assert_eq!(
+        store.scan_in_db(0, 99999, None, 10).unwrap(),
+        (0, Vec::new())
+    );
+    assert!(store.scan_in_db(4, 0, None, 10).is_err());
+
+    store.close().unwrap();
+    assert!(store.scan_in_db(0, 0, None, 10).is_err());
+    assert!(store.strlen_in_db(0, b"order:01").is_err());
 }

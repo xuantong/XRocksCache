@@ -870,3 +870,150 @@ async fn test_multi_db_resp_and_http_isolation() {
     http_handle.await.unwrap().unwrap();
     store.close().unwrap();
 }
+
+#[tokio::test]
+async fn test_dms_compatibility_commands_type_scan_config_info_time_strlen() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(
+        Store::open_with_options(
+            dir.path(),
+            StoreOptions {
+                databases: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut cfg = Config::default();
+    cfg.dir = dir.path().display().to_string();
+    cfg.databases = 8;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv = Server::new(cfg, Arc::clone(&store), "0.3.0-dms-test");
+    let handle = tokio::spawn(async move { srv.serve(listener, rx).await });
+
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+
+    // Populate db0 and db1
+    assert_eq!(
+        send_resp(
+            &mut conn,
+            &encode_resp(&["MSET", "dms:a", "hello", "dms:b", "world!", "other:1", "x"])
+        )
+        .await,
+        "+OK\r\n"
+    );
+
+    // TYPE & STRLEN
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["TYPE", "dms:a"])).await,
+        "+string\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["TYPE", "missing"])).await,
+        "+none\r\n"
+    );
+    assert!(send_resp(&mut conn, &encode_resp(&["TYPE"]))
+        .await
+        .starts_with("-ERR wrong number"));
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["STRLEN", "dms:b"])).await,
+        ":6\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["STRLEN", "missing"])).await,
+        ":0\r\n"
+    );
+    assert!(send_resp(&mut conn, &encode_resp(&["STRLEN"]))
+        .await
+        .starts_with("-ERR wrong number"));
+
+    // SCAN with MATCH, COUNT, TYPE string, TYPE hash, and invalid syntax
+    let scan_dms = send_resp(
+        &mut conn,
+        &encode_resp(&[
+            "SCAN", "0", "MATCH", "dms:*", "COUNT", "10", "TYPE", "string",
+        ]),
+    )
+    .await;
+    assert!(scan_dms.starts_with("*2\r\n$1\r\n0\r\n*2\r\n"));
+    assert!(scan_dms.contains("dms:a") && scan_dms.contains("dms:b"));
+
+    let scan_hash = send_resp(&mut conn, &encode_resp(&["SCAN", "0", "TYPE", "hash"])).await;
+    assert_eq!(scan_hash, "*2\r\n$1\r\n0\r\n*0\r\n");
+
+    assert!(send_resp(&mut conn, &encode_resp(&["SCAN"]))
+        .await
+        .starts_with("-ERR wrong number"));
+    assert!(send_resp(&mut conn, &encode_resp(&["SCAN", "abc"]))
+        .await
+        .starts_with("-ERR invalid cursor"));
+    assert!(
+        send_resp(&mut conn, &encode_resp(&["SCAN", "0", "COUNT", "0"]))
+            .await
+            .starts_with("-ERR value is not an integer")
+    );
+    assert!(send_resp(&mut conn, &encode_resp(&["SCAN", "0", "MATCH"]))
+        .await
+        .starts_with("-ERR syntax error"));
+    assert!(send_resp(&mut conn, &encode_resp(&["SCAN", "0", "BOGUS"]))
+        .await
+        .starts_with("-ERR syntax error"));
+
+    // CONFIG GET (read-only) & CONFIG SET rejection
+    let cfg_db = send_resp(&mut conn, &encode_resp(&["CONFIG", "GET", "databases"])).await;
+    assert_eq!(cfg_db, "*2\r\n$9\r\ndatabases\r\n$1\r\n8\r\n");
+
+    let cfg_all = send_resp(&mut conn, &encode_resp(&["CONFIG", "GET", "*"])).await;
+    assert!(
+        cfg_all.contains("databases")
+            && cfg_all.contains("maxmemory")
+            && cfg_all.contains("maxclients")
+    );
+
+    assert!(send_resp(
+        &mut conn,
+        &encode_resp(&["CONFIG", "SET", "databases", "4"])
+    )
+    .await
+    .starts_with("-ERR unsupported CONFIG"));
+    assert!(send_resp(&mut conn, &encode_resp(&["CONFIG"]))
+        .await
+        .starts_with("-ERR wrong number"));
+    assert!(send_resp(&mut conn, &encode_resp(&["CONFIG", "GET"]))
+        .await
+        .starts_with("-ERR wrong number"));
+
+    // TIME
+    let time_res = send_resp(&mut conn, &encode_resp(&["TIME"])).await;
+    assert!(time_res.starts_with("*2\r\n$"));
+
+    // INFO sections required by DMS
+    let info_all = send_resp(&mut conn, &encode_resp(&["INFO"])).await;
+    assert!(info_all.contains("redis_version:7.0.0"));
+    assert!(info_all.contains("# Clients"));
+    assert!(info_all.contains("# Memory"));
+    assert!(info_all.contains("used_memory:"));
+    assert!(info_all.contains("maxmemory:"));
+    assert!(info_all.contains("# Stats"));
+    assert!(info_all.contains("keyspace_hits:"));
+    assert!(info_all.contains("# Replication"));
+    assert!(info_all.contains("role:master"));
+    assert!(info_all.contains("db0:keys="));
+
+    let info_mem = send_resp(&mut conn, &encode_resp(&["INFO", "memory"])).await;
+    assert!(info_mem.contains("# Memory"));
+    assert!(!info_mem.contains("# Server"));
+
+    assert!(send_resp(&mut conn, &encode_resp(&["INFO", "a", "b"]))
+        .await
+        .starts_with("-ERR wrong number"));
+
+    drop(conn);
+    let _ = tx.send(true);
+    handle.await.unwrap().unwrap();
+    store.close().unwrap();
+}

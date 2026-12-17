@@ -17,7 +17,7 @@ Chinese documentation is available in [README.md](README.md).
 - Server binary: `xrockscache` (benchmark tool: `xrcbench`)
 - Protocol: common Redis RESP2 commands + optional read-only HTTP API (`/get`, `/mget`, `/exists`, `/ttl`, `/status`, `/health`; see [HTTP API guide](docs/http-api_EN.md))
 - Multi-database isolation: Redis-style multi-DB support (`databases` in config, default `16`, range `1..256`), with each DB physically isolated under `<dir>/rocksdb/db<N>` (`db1+` opened lazily on first write, sharing one Block Cache and unified disk watermarks); select via `SELECT <index>` in RESP, `?db=<index>` in HTTP API, or `-db <index>` in `xrcbench`
-- Commands: `GET`, `MGET`, `SET`, `MSET`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `PING`, `ECHO`, `AUTH`, `HELLO`, `QUIT`, `SELECT`, `INFO`, `DBSIZE`, `CLIENT`, `COMMAND`
+- Commands: `GET`, `MGET`, `SET`, `MSET`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `TYPE`, `STRLEN`, `SCAN` (with `MATCH`/`COUNT`/`TYPE` and `fill_cache(false)` to protect hot block cache), `INCR`, `DECR`, `INCRBY`, `DECRBY`, `PING`, `ECHO`, `AUTH`, `HELLO`, `QUIT`, `SELECT`, `INFO [section]`, `DBSIZE`, `CONFIG GET` (read-only), `TIME`, `CLIENT`, `COMMAND` (ready for Alibaba Cloud DMS over VPC private network and standard Redis GUIs)
 - Production storage: RocksDB with LZ4, leveled compaction, blob files, blob GC, and a TTL compaction filter
 - Limits: key <= 512KiB, value <= 5MiB, write TTL <= 15 days
 - Expiration semantics: the read path guarantees expired keys are invisible; the RocksDB compaction filter performs delayed physical cleanup

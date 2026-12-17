@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::resp::Writer;
 use crate::server::Server;
-use crate::store::{SetMode, SetOptions, MAX_TTL};
+use crate::store::{glob_match, SetMode, SetOptions, MAX_TTL};
 
 impl Server {
     /// Returns true if the command touches RocksDB storage and should execute on the blocking pool.
-    /// Pure-memory commands (PING, ECHO, AUTH, HELLO, SELECT, CLIENT, COMMAND, QUIT, unknown)
+    /// Pure-memory commands (PING, ECHO, AUTH, HELLO, SELECT, CONFIG, CLIENT, COMMAND, TIME, QUIT, unknown)
     /// return false and can run directly on the async task without thread hopping.
     pub(crate) fn is_store_command(cmd_upper: &str) -> bool {
         matches!(
@@ -24,6 +24,9 @@ impl Server {
                 | "PEXPIRE"
                 | "TTL"
                 | "PTTL"
+                | "TYPE"
+                | "STRLEN"
+                | "SCAN"
                 | "DBSIZE"
                 | "INFO"
                 | "INCR"
@@ -105,11 +108,16 @@ impl Server {
             "PEXPIRE" => self.cmd_expire(w, args, *current_db, Duration::from_millis(1)),
             "TTL" => self.cmd_ttl(w, args, *current_db, Duration::from_secs(1)),
             "PTTL" => self.cmd_ttl(w, args, *current_db, Duration::from_millis(1)),
+            "TYPE" => self.cmd_type(w, args, *current_db),
+            "STRLEN" => self.cmd_strlen(w, args, *current_db),
+            "SCAN" => self.cmd_scan(w, args, *current_db),
             "DBSIZE" => {
                 let _ = w.integer(self.store.dbsize_in_db(*current_db));
             }
-            "INFO" => self.cmd_info(w),
+            "INFO" => self.cmd_info(w, args),
             "SELECT" => self.cmd_select(w, args, current_db),
+            "CONFIG" => self.cmd_config(w, args),
+            "TIME" => self.cmd_time(w),
             "COMMAND" => {
                 let _ = w.array_len(0);
             }
@@ -418,36 +426,299 @@ impl Server {
         }
     }
 
-    fn cmd_info<W: Write>(&self, w: &mut Writer<W>) {
-        let stats = self.store.stats();
-        let get_stat = |k: &str| stats.get(k).map(String::as_str).unwrap_or("");
-        let keyspace_lines = match self.store.status() {
-            Ok(st) => {
-                let mut ks = String::new();
-                for idx in 0..st.databases {
-                    let name = format!("db{}", idx);
-                    if let Some(keys) = st.db_keys.get(&name) {
-                        ks.push_str(&format!("{}:keys={},expires=0\r\n", name, keys));
+    fn cmd_type<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
+        if args.len() != 2 {
+            let _ = w.error("ERR wrong number of arguments for 'type' command");
+            return;
+        }
+        match self
+            .store
+            .exists_with_error_in_db(db, &[args[1].as_slice()])
+        {
+            Ok(n) if n > 0 => {
+                let _ = w.simple_string("string");
+            }
+            Ok(_) => {
+                let _ = w.simple_string("none");
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_strlen<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
+        if args.len() != 2 {
+            let _ = w.error("ERR wrong number of arguments for 'strlen' command");
+            return;
+        }
+        match self.store.strlen_in_db(db, &args[1]) {
+            Ok(len) => {
+                let _ = w.integer(len);
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_scan<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
+        if args.len() < 2 {
+            let _ = w.error("ERR wrong number of arguments for 'scan' command");
+            return;
+        }
+        let Some(cursor) = parse_u64(&args[1]) else {
+            let _ = w.error("ERR invalid cursor");
+            return;
+        };
+
+        let mut pattern: Option<&[u8]> = None;
+        let mut count: usize = 10;
+        let mut type_filter: Option<String> = None;
+
+        let mut i = 2;
+        while i < args.len() {
+            let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+            match opt.as_str() {
+                "MATCH" => {
+                    i += 1;
+                    if i >= args.len() {
+                        let _ = w.error("ERR syntax error");
+                        return;
+                    }
+                    pattern = Some(args[i].as_slice());
+                }
+                "COUNT" => {
+                    i += 1;
+                    if i >= args.len() {
+                        let _ = w.error("ERR syntax error");
+                        return;
+                    }
+                    match parse_i64(&args[i]) {
+                        Some(v) if v > 0 => count = v as usize,
+                        _ => {
+                            let _ = w.error("ERR value is not an integer or out of range");
+                            return;
+                        }
                     }
                 }
-                ks
+                "TYPE" => {
+                    i += 1;
+                    if i >= args.len() {
+                        let _ = w.error("ERR syntax error");
+                        return;
+                    }
+                    type_filter = Some(String::from_utf8_lossy(&args[i]).to_ascii_lowercase());
+                }
+                _ => {
+                    let _ = w.error("ERR syntax error");
+                    return;
+                }
             }
-            Err(_) => format!(
-                "db0:keys={},expires={}\r\n",
-                get_stat("keys"),
-                get_stat("expires")
-            ),
-        };
-        let mut body = format!(
-            "# Server\r\n\
+            i += 1;
+        }
+
+        // XRocksCache only stores String values; non-string TYPE filter yields empty immediately.
+        if let Some(ref tf) = type_filter {
+            if tf != "string" {
+                let _ = w.array_len(2);
+                let _ = w.bulk_string("0");
+                let _ = w.array_len(0);
+                return;
+            }
+        }
+
+        match self.store.scan_in_db(db, cursor, pattern, count) {
+            Ok((next_cursor, keys)) => {
+                let _ = w.array_len(2);
+                let _ = w.bulk_string(&next_cursor.to_string());
+                let _ = w.array_len(keys.len());
+                for key in keys {
+                    let _ = w.bulk_bytes(&key);
+                }
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_config<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+        if args.len() < 2 {
+            let _ = w.error("ERR wrong number of arguments for 'config' command");
+            return;
+        }
+        let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
+        if sub != "GET" {
+            let _ = w.error("ERR unsupported CONFIG subcommand (read-only CONFIG GET only)");
+            return;
+        }
+        if args.len() != 3 {
+            let _ = w.error("ERR wrong number of arguments for 'config|get' command");
+            return;
+        }
+        let pat_lower = String::from_utf8_lossy(&args[2]).to_ascii_lowercase();
+        let params: [(&str, String); 10] = [
+            ("databases", self.store.databases().to_string()),
+            ("maxclients", self.cfg.maxclients.to_string()),
+            ("bind", self.cfg.bind.clone()),
+            ("port", self.cfg.port.to_string()),
+            ("dir", self.cfg.dir.clone()),
+            ("timeout", "30".to_string()),
+            ("maxmemory", self.store.disk_budget_bytes().to_string()),
+            ("maxmemory-policy", "noeviction".to_string()),
+            ("save", String::new()),
+            ("appendonly", "no".to_string()),
+        ];
+
+        let mut matched: Vec<(&str, &str)> = Vec::new();
+        for (k, v) in &params {
+            if glob_match(pat_lower.as_bytes(), k.as_bytes()) {
+                matched.push((*k, v.as_str()));
+            }
+        }
+        let _ = w.array_len(matched.len() * 2);
+        for (k, v) in matched {
+            let _ = w.bulk_string(k);
+            let _ = w.bulk_string(v);
+        }
+    }
+
+    fn cmd_time<W: Write>(&self, w: &mut Writer<W>) {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let _ = w.array_len(2);
+        let _ = w.bulk_string(&dur.as_secs().to_string());
+        let _ = w.bulk_string(&dur.subsec_micros().to_string());
+    }
+
+    fn cmd_info<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+        if args.len() > 2 {
+            let _ = w.error("ERR wrong number of arguments for 'info' command");
+            return;
+        }
+        let section = args
+            .get(1)
+            .map(|s| String::from_utf8_lossy(s).to_ascii_lowercase())
+            .unwrap_or_else(|| "default".to_string());
+        let include_all = section == "default" || section == "all" || section == "everything";
+        let want = |name: &str| include_all || section == name;
+
+        let stats = self.store.stats();
+        let get_stat = |k: &str| stats.get(k).map(String::as_str).unwrap_or("");
+        let status_opt = self.store.status().ok();
+
+        let uptime_secs = self.started.elapsed().as_secs();
+        let connected = self.active.load(Ordering::SeqCst);
+
+        let mut sections: Vec<String> = Vec::new();
+
+        if want("server") {
+            sections.push(format!(
+                "# Server\r\n\
+redis_version:7.0.0\r\n\
 xrockscache_version:{}\r\n\
+redis_mode:standalone\r\n\
+os:{}\r\n\
+arch_bits:64\r\n\
+tcp_port:{}\r\n\
 uptime_in_seconds:{}\r\n\
+uptime_in_days:{}\r\n",
+                self.version,
+                std::env::consts::OS,
+                self.cfg.port,
+                uptime_secs,
+                uptime_secs / 86_400,
+            ));
+        }
+
+        if want("clients") {
+            sections.push(format!(
+                "# Clients\r\n\
 connected_clients:{}\r\n\
-\r\n\
-# Keyspace\r\n\
-{}\
-\r\n\
-# XRocksCache\r\n\
+maxclients:{}\r\n",
+                connected, self.cfg.maxclients,
+            ));
+        }
+
+        if want("memory") {
+            let (used_mem, rss_mem, dataset_mem, max_mem) = match status_opt.as_ref() {
+                Some(st) => (
+                    st.disk_usage_bytes,
+                    st.rocksdb_memtable_bytes
+                        .saturating_add(st.rocksdb_block_cache_bytes),
+                    st.live_data_bytes,
+                    st.disk_budget_bytes,
+                ),
+                None => (0, 0, 0, self.store.disk_budget_bytes()),
+            };
+            sections.push(format!(
+                "# Memory\r\n\
+used_memory:{}\r\n\
+used_memory_human:{}\r\n\
+used_memory_rss:{}\r\n\
+used_memory_rss_human:{}\r\n\
+used_memory_dataset:{}\r\n\
+maxmemory:{}\r\n\
+maxmemory_human:{}\r\n\
+maxmemory_policy:noeviction\r\n",
+                used_mem,
+                format_bytes_human(used_mem),
+                rss_mem,
+                format_bytes_human(rss_mem),
+                dataset_mem,
+                max_mem,
+                format_bytes_human(max_mem),
+            ));
+        }
+
+        if want("stats") {
+            let (hits, misses) = match status_opt.as_ref() {
+                Some(st) => (st.get_hits, st.get_misses),
+                None => (0, 0),
+            };
+            sections.push(format!(
+                "# Stats\r\n\
+keyspace_hits:{}\r\n\
+keyspace_misses:{}\r\n",
+                hits, misses,
+            ));
+        }
+
+        if want("replication") {
+            sections.push(
+                "# Replication\r\n\
+role:master\r\n\
+connected_slaves:0\r\n"
+                    .to_string(),
+            );
+        }
+
+        if want("keyspace") {
+            let keyspace_lines = match status_opt.as_ref() {
+                Some(st) => {
+                    let mut ks = String::new();
+                    for idx in 0..st.databases {
+                        let name = format!("db{}", idx);
+                        if let Some(keys) = st.db_keys.get(&name) {
+                            ks.push_str(&format!("{}:keys={},expires=0,avg_ttl=0\r\n", name, keys));
+                        }
+                    }
+                    ks
+                }
+                None => format!(
+                    "db0:keys={},expires={},avg_ttl=0\r\n",
+                    get_stat("keys"),
+                    get_stat("expires")
+                ),
+            };
+            sections.push(format!("# Keyspace\r\n{}", keyspace_lines));
+        }
+
+        if want("xrockscache") {
+            let mut xrc = format!(
+                "# XRocksCache\r\n\
 databases:{}\r\n\
 active_databases:{}\r\n\
 max_key_bytes:{}\r\n\
@@ -482,68 +753,68 @@ active_expire_bucket_seconds:{}\r\n\
 active_expire_interval_seconds:{}\r\n\
 active_expire_cycle_budget_ms:{}\r\n\
 active_expire_max_deletes_per_cycle:{}\r\n",
-            self.version,
-            self.started.elapsed().as_secs(),
-            self.active.load(Ordering::SeqCst),
-            keyspace_lines,
-            get_stat("databases"),
-            get_stat("active_databases"),
-            get_stat("max_key"),
-            get_stat("max_value"),
-            get_stat("max_ttl_sec"),
-            get_stat("aof_path"),
-            get_stat("rocksdb_path"),
-            get_stat("rocksdb_estimate_live_data_size"),
-            get_stat("rocksdb_pending_compaction_bytes"),
-            get_stat("rocksdb_auto_tuned"),
-            get_stat("rocksdb_compression"),
-            get_stat("rocksdb_disk_budget_bytes"),
-            get_stat("rocksdb_memory_budget_bytes"),
-            get_stat("rocksdb_block_cache_bytes"),
-            get_stat("rocksdb_write_buffer_bytes"),
-            get_stat("rocksdb_target_file_size_bytes"),
-            get_stat("rocksdb_blob_files_enabled"),
-            get_stat("rocksdb_min_blob_size_bytes"),
-            get_stat("rocksdb_blob_file_size_bytes"),
-            get_stat("rocksdb_blob_gc_enabled"),
-            get_stat("rocksdb_max_background_jobs"),
-            get_stat("rocksdb_max_subcompactions"),
-            get_stat("rocksdb_soft_pending_bytes"),
-            get_stat("rocksdb_hard_pending_bytes"),
-            get_stat("rocksdb_rate_limiter_bytes_sec"),
-            get_stat("rocksdb_periodic_compaction_sec"),
-            get_stat("disk_warn_watermark_bytes"),
-            get_stat("disk_slowdown_watermark_bytes"),
-            get_stat("disk_reject_watermark_bytes"),
-            get_stat("active_expire_enabled"),
-            get_stat("active_expire_bucket_seconds"),
-            get_stat("active_expire_interval_seconds"),
-            get_stat("active_expire_cycle_budget_ms"),
-            get_stat("active_expire_max_deletes_cycle"),
-        );
-        for key in [
-            "get_hits",
-            "get_misses",
-            "get_hit_ratio",
-            "disk_watermark_level",
-            "disk_usage_bytes",
-            "disk_free_bytes",
-            "disk_reserve_bytes",
-            "disk_sample_failed",
-            "rocksdb_background_errors",
-            "rocksdb_oldest_sst_age_sec",
-            "rocksdb_immutable_memtables",
-            "rocksdb_num_running_compactions",
-            "rocksdb_num_running_flushes",
-            "rocksdb_memtable_bytes",
-            "rocksdb_l0_files",
-            "write_rate_bytes_sec",
-        ] {
-            body.push_str(key);
-            body.push(':');
-            body.push_str(get_stat(key));
-            body.push_str("\r\n");
+                get_stat("databases"),
+                get_stat("active_databases"),
+                get_stat("max_key"),
+                get_stat("max_value"),
+                get_stat("max_ttl_sec"),
+                get_stat("aof_path"),
+                get_stat("rocksdb_path"),
+                get_stat("rocksdb_estimate_live_data_size"),
+                get_stat("rocksdb_pending_compaction_bytes"),
+                get_stat("rocksdb_auto_tuned"),
+                get_stat("rocksdb_compression"),
+                get_stat("rocksdb_disk_budget_bytes"),
+                get_stat("rocksdb_memory_budget_bytes"),
+                get_stat("rocksdb_block_cache_bytes"),
+                get_stat("rocksdb_write_buffer_bytes"),
+                get_stat("rocksdb_target_file_size_bytes"),
+                get_stat("rocksdb_blob_files_enabled"),
+                get_stat("rocksdb_min_blob_size_bytes"),
+                get_stat("rocksdb_blob_file_size_bytes"),
+                get_stat("rocksdb_blob_gc_enabled"),
+                get_stat("rocksdb_max_background_jobs"),
+                get_stat("rocksdb_max_subcompactions"),
+                get_stat("rocksdb_soft_pending_bytes"),
+                get_stat("rocksdb_hard_pending_bytes"),
+                get_stat("rocksdb_rate_limiter_bytes_sec"),
+                get_stat("rocksdb_periodic_compaction_sec"),
+                get_stat("disk_warn_watermark_bytes"),
+                get_stat("disk_slowdown_watermark_bytes"),
+                get_stat("disk_reject_watermark_bytes"),
+                get_stat("active_expire_enabled"),
+                get_stat("active_expire_bucket_seconds"),
+                get_stat("active_expire_interval_seconds"),
+                get_stat("active_expire_cycle_budget_ms"),
+                get_stat("active_expire_max_deletes_cycle"),
+            );
+            for key in [
+                "get_hits",
+                "get_misses",
+                "get_hit_ratio",
+                "disk_watermark_level",
+                "disk_usage_bytes",
+                "disk_free_bytes",
+                "disk_reserve_bytes",
+                "disk_sample_failed",
+                "rocksdb_background_errors",
+                "rocksdb_oldest_sst_age_sec",
+                "rocksdb_immutable_memtables",
+                "rocksdb_num_running_compactions",
+                "rocksdb_num_running_flushes",
+                "rocksdb_memtable_bytes",
+                "rocksdb_l0_files",
+                "write_rate_bytes_sec",
+            ] {
+                xrc.push_str(key);
+                xrc.push(':');
+                xrc.push_str(get_stat(key));
+                xrc.push_str("\r\n");
+            }
+            sections.push(xrc);
         }
+
+        let body = sections.join("\r\n");
         let _ = w.bulk_string(&body);
     }
 
@@ -623,6 +894,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn parse_i64(bytes: &[u8]) -> Option<i64> {
     std::str::from_utf8(bytes).ok()?.parse::<i64>().ok()
+}
+
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.parse::<u64>().ok()
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2}G", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2}M", b / MIB)
+    } else if b >= KIB {
+        format!("{:.2}K", b / KIB)
+    } else {
+        format!("{}B", bytes)
+    }
 }
 
 fn format_err(err: &str) -> String {

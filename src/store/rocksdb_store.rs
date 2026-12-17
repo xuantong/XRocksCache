@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rocksdb::compaction_filter::Decision;
 use rocksdb::{
-    BlockBasedOptions, Cache, DBCompactionStyle, DBCompressionType, FlushOptions, Options,
-    ReadOptions, WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, Cache, DBCompactionStyle, DBCompressionType, Direction, FlushOptions,
+    IteratorMode, Options, ReadOptions, WriteBatch, WriteOptions, DB,
 };
 use serde::Serialize;
 use tracing::{error, info, warn};
@@ -26,6 +26,68 @@ pub const ENCODED_HEADER_BYTES: usize = 20;
 pub const RECORD_VERSION: u8 = 1;
 pub const VALUE_MAGIC: [u8; 4] = *b"XRC1";
 const NUM_STRIPES: usize = 256;
+const MAX_SCAN_CURSORS: usize = 1024;
+const SCAN_CURSOR_TTL: Duration = Duration::from_secs(300);
+const MAX_SCAN_COUNT: usize = 1000;
+
+struct ScanCursorEntry {
+    db: usize,
+    next_key: Vec<u8>,
+    created_at: Instant,
+}
+
+struct ScanCursors {
+    next_id: u64,
+    entries: HashMap<u64, ScanCursorEntry>,
+}
+
+impl ScanCursors {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn take(&mut self, id: u64, db: usize) -> Option<Vec<u8>> {
+        let entry = self.entries.remove(&id)?;
+        if entry.db != db || entry.created_at.elapsed() > SCAN_CURSOR_TTL {
+            return None;
+        }
+        Some(entry.next_key)
+    }
+
+    fn insert(&mut self, db: usize, next_key: Vec<u8>) -> u64 {
+        let now = Instant::now();
+        self.entries
+            .retain(|_, v| now.duration_since(v.created_at) <= SCAN_CURSOR_TTL);
+        if self.entries.len() >= MAX_SCAN_CURSORS {
+            if let Some(oldest_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_id);
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.entries.insert(
+            id,
+            ScanCursorEntry {
+                db,
+                next_key,
+                created_at: now,
+            },
+        );
+        id
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 #[derive(Debug, Default)]
 struct DiskState {
@@ -86,6 +148,7 @@ pub struct Store {
     disk_state: Arc<Mutex<DiskState>>,
     disk_stop: Arc<DiskStopSignal>,
     disk_thread: Mutex<Option<JoinHandle<()>>>,
+    scan_cursors: Mutex<ScanCursors>,
     get_hits: AtomicU64,
     get_misses: AtomicU64,
 }
@@ -231,6 +294,7 @@ impl Store {
             disk_state,
             disk_stop,
             disk_thread: Mutex::new(Some(handle)),
+            scan_cursors: Mutex::new(ScanCursors::new()),
             get_hits: AtomicU64::new(0),
             get_misses: AtomicU64::new(0),
         })
@@ -238,6 +302,10 @@ impl Store {
 
     pub fn databases(&self) -> usize {
         self.databases
+    }
+
+    pub fn disk_budget_bytes(&self) -> u64 {
+        self.tuning.disk_budget_bytes
     }
 
     pub fn validate_db(&self, db: usize) -> Result<(), String> {
@@ -290,6 +358,10 @@ impl Store {
         for slot in table.dbs.iter_mut() {
             let _ = slot.take();
         }
+        self.scan_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(())
     }
 
@@ -776,6 +848,98 @@ impl Store {
             return 0;
         };
         rocks_property_int(db, "rocksdb.estimate-num-keys") as i64
+    }
+
+    pub fn strlen_in_db(&self, db_idx: usize, key: &[u8]) -> Result<i64, String> {
+        self.validate_db(db_idx)?;
+        validate_key_value(key, &[])?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            return Ok(0);
+        };
+        let read_opts = ReadOptions::default();
+        let Some(encoded) = db.get_opt(key, &read_opts).map_err(|e| e.to_string())? else {
+            return Ok(0);
+        };
+        match live_encoded_len(&encoded, now_unix_ms())? {
+            Some(len) => Ok(len as i64),
+            None => Ok(0),
+        }
+    }
+
+    pub fn scan_in_db(
+        &self,
+        db_idx: usize,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        count: usize,
+    ) -> Result<(u64, Vec<Vec<u8>>), String> {
+        self.validate_db(db_idx)?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            return Ok((0, Vec::new()));
+        };
+
+        let limit = count.clamp(1, MAX_SCAN_COUNT);
+        let max_examined = limit.saturating_mul(20).clamp(200, 10_000);
+        let prefix = pattern.map(literal_prefix).unwrap_or_default();
+
+        let start_key: Option<Vec<u8>> = if cursor == 0 {
+            if prefix.is_empty() {
+                None
+            } else {
+                Some(prefix.clone())
+            }
+        } else {
+            let mut cursors = self.scan_cursors.lock().unwrap_or_else(|e| e.into_inner());
+            match cursors.take(cursor, db_idx) {
+                Some(k) => Some(k),
+                None => return Ok((0, Vec::new())),
+            }
+        };
+
+        let mut read_opts = ReadOptions::default();
+        // Avoid polluting hot Block Cache during administrative/DMS key scans.
+        read_opts.fill_cache(false);
+        let mode = match start_key.as_deref() {
+            Some(k) => IteratorMode::From(k, Direction::Forward),
+            None => IteratorMode::Start,
+        };
+
+        let now_ms = now_unix_ms();
+        let mut results = Vec::with_capacity(limit.min(128));
+        let mut examined = 0usize;
+        let mut next_cursor = 0u64;
+
+        for item in db.iterator_opt(mode, read_opts) {
+            let (key, val) = item.map_err(|e| e.to_string())?;
+            if !prefix.is_empty() && !key.starts_with(&prefix) {
+                break;
+            }
+            if results.len() >= limit || examined >= max_examined {
+                let mut cursors = self.scan_cursors.lock().unwrap_or_else(|e| e.into_inner());
+                next_cursor = cursors.insert(db_idx, key.to_vec());
+                break;
+            }
+            examined += 1;
+            if live_encoded_len(&val, now_ms).ok().flatten().is_none() {
+                continue;
+            }
+            if let Some(pat) = pattern {
+                if !glob_match(pat, &key) {
+                    continue;
+                }
+            }
+            results.push(key.to_vec());
+        }
+
+        Ok((next_cursor, results))
     }
 
     pub fn status(&self) -> Result<StoreStatus, String> {
@@ -1333,6 +1497,149 @@ pub fn decode_value(encoded: &[u8], now_ms: i64) -> Result<(Option<Vec<u8>>, i64
         expires_at,
         false,
     ))
+}
+
+/// Returns `Ok(Some(value_len))` if `encoded` is a valid, non-expired record,
+/// `Ok(None)` if expired, or `Err` on record header corruption.
+fn live_encoded_len(encoded: &[u8], now_ms: i64) -> Result<Option<usize>, String> {
+    if encoded.len() < ENCODED_HEADER_BYTES {
+        return Err("corrupt value header".to_string());
+    }
+    if encoded[0..4] != VALUE_MAGIC {
+        return Err("corrupt value magic".to_string());
+    }
+    if encoded[4] != RECORD_VERSION {
+        return Err(format!("unsupported value version {}", encoded[4]));
+    }
+    let expires_at = u64::from_le_bytes(encoded[8..16].try_into().unwrap()) as i64;
+    let value_len = u32::from_le_bytes(encoded[16..20].try_into().unwrap()) as usize;
+    if ENCODED_HEADER_BYTES + value_len != encoded.len() {
+        return Err("corrupt value length".to_string());
+    }
+    if expires_at > 0 && expires_at <= now_ms {
+        return Ok(None);
+    }
+    Ok(Some(value_len))
+}
+
+/// Redis-compatible glob pattern matcher supporting `*`, `?`, `[abc]`, `[a-z]`, `[^a-z]`, and `\x`.
+pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            while pi < pattern.len() && pattern[pi] == b'*' {
+                pi += 1;
+            }
+            if pi == pattern.len() {
+                return true;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if let Some(next_pi) = match_glob_token(pattern, pi, text[ti]) {
+            pi = next_pi;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn match_glob_token(pattern: &[u8], pi: usize, ch: u8) -> Option<usize> {
+    if pi >= pattern.len() {
+        return None;
+    }
+    match pattern[pi] {
+        b'?' => Some(pi + 1),
+        b'\\' => {
+            if pi + 1 < pattern.len() {
+                (pattern[pi + 1] == ch).then_some(pi + 2)
+            } else {
+                (ch == b'\\').then_some(pi + 1)
+            }
+        }
+        b'[' => {
+            let mut i = pi + 1;
+            let negated = if i < pattern.len() && pattern[i] == b'^' {
+                i += 1;
+                true
+            } else {
+                false
+            };
+            let mut matched = false;
+            let start_i = i;
+            while i < pattern.len() {
+                if pattern[i] == b']' && i > start_i {
+                    return if matched != negated {
+                        Some(i + 1)
+                    } else {
+                        None
+                    };
+                }
+                let c = if pattern[i] == b'\\' && i + 1 < pattern.len() {
+                    i += 1;
+                    pattern[i]
+                } else {
+                    pattern[i]
+                };
+                if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
+                    let end_c = if pattern[i + 2] == b'\\' && i + 3 < pattern.len() {
+                        i += 3;
+                        pattern[i]
+                    } else {
+                        i += 2;
+                        pattern[i]
+                    };
+                    let (lo, hi) = if c <= end_c { (c, end_c) } else { (end_c, c) };
+                    if ch >= lo && ch <= hi {
+                        matched = true;
+                    }
+                } else if c == ch {
+                    matched = true;
+                }
+                i += 1;
+            }
+            // Unclosed '[' falls back to literal '[' match.
+            (ch == b'[').then_some(pi + 1)
+        }
+        lit => (lit == ch).then_some(pi + 1),
+    }
+}
+
+fn literal_prefix(pattern: &[u8]) -> Vec<u8> {
+    let mut prefix = Vec::new();
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'*' | b'?' | b'[' => break,
+            b'\\' => {
+                if i + 1 < pattern.len() {
+                    prefix.push(pattern[i + 1]);
+                    i += 2;
+                } else {
+                    prefix.push(b'\\');
+                    i += 1;
+                }
+            }
+            b => {
+                prefix.push(b);
+                i += 1;
+            }
+        }
+    }
+    prefix
 }
 
 fn get_live_record(db: &DB, key: &[u8], now_ms: i64) -> Result<Option<StoredRecord>, String> {
