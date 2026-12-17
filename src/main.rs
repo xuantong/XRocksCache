@@ -194,6 +194,7 @@ where
         bind = %cfg.bind,
         port = cfg.port,
         dir = %cfg.dir,
+        databases = cfg.databases,
         log_dir = %cfg.log_dir,
         log_level = %cfg.log_level,
         log_format = %cfg.log_format,
@@ -236,6 +237,7 @@ where
         &cfg.dir,
         StoreOptions {
             write_rate_mib: cfg.write_rate_mib,
+            databases: cfg.databases,
             tuning: Some(rocks_tuning),
             ..StoreOptions::default()
         },

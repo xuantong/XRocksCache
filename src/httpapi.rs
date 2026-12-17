@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -9,13 +9,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::store::Store;
+use crate::store::{Store, StoreStatus};
 
 pub const MAX_BATCH_KEYS: usize = 64;
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,6 +28,14 @@ pub struct HttpApiState {
     auth_keys: Arc<Vec<String>>,
     concurrency_limit: Arc<Semaphore>,
     request_timeout: Duration,
+    started: Instant,
+}
+
+#[derive(Serialize)]
+struct HttpStatusResponse {
+    uptime_seconds: u64,
+    #[serde(flatten)]
+    store: StoreStatus,
 }
 
 pub struct HttpApiConfig {
@@ -72,6 +81,7 @@ impl HttpApiServer {
                 auth_keys: Arc::new(auth_keys),
                 concurrency_limit: Arc::new(Semaphore::new(DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS)),
                 request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
+                started: Instant::now(),
             },
         }
     }
@@ -109,6 +119,7 @@ pub fn build_router(state: HttpApiState) -> Router {
         .route("/mget", get(handle_mget))
         .route("/exists", get(handle_exists))
         .route("/ttl", get(handle_ttl))
+        .route("/status", get(handle_status))
         .route("/health", get(handle_health))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -240,6 +251,36 @@ fn check_auth(
     }
 }
 
+fn parse_db_param(store: &Store, params: &HashMap<String, String>) -> Result<usize, Response> {
+    let Some(raw) = params.get("db") else {
+        return Ok(0);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let idx: i64 = trimmed.parse().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid db parameter: must be a non-negative integer" })),
+        )
+            .into_response()
+    })?;
+    if idx < 0 || (idx as usize) >= store.databases() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "db index out of range (valid: 0..{})",
+                    store.databases().saturating_sub(1)
+                )
+            })),
+        )
+            .into_response());
+    }
+    Ok(idx as usize)
+}
+
 async fn handle_get(
     State(state): State<HttpApiState>,
     headers: HeaderMap,
@@ -248,6 +289,10 @@ async fn handle_get(
     if let Err(resp) = check_auth(&state, &headers, &params, "/get") {
         return resp;
     }
+    let db = match parse_db_param(&state.store, &params) {
+        Ok(db) => db,
+        Err(resp) => return resp,
+    };
     let key = params.get("key").map(|s| s.trim()).unwrap_or("");
     if key.is_empty() {
         return (
@@ -259,7 +304,9 @@ async fn handle_get(
 
     let store = Arc::clone(&state.store);
     let key_owned = key.to_string();
-    let res = tokio::task::spawn_blocking(move || store.get_with_error(key_owned.as_bytes())).await;
+    let res =
+        tokio::task::spawn_blocking(move || store.get_with_error_in_db(db, key_owned.as_bytes()))
+            .await;
 
     match res {
         Ok(Ok(Some(val))) => (
@@ -302,6 +349,10 @@ async fn handle_mget(
     if let Err(resp) = check_auth(&state, &headers, &params, "/mget") {
         return resp;
     }
+    let db = match parse_db_param(&state.store, &params) {
+        Ok(db) => db,
+        Err(resp) => return resp,
+    };
     let Some(keys_param) = params.get("keys").filter(|s| !s.is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -333,7 +384,7 @@ async fn handle_mget(
     let keys_for_query = valid_keys.clone();
     let res = tokio::task::spawn_blocking(move || {
         let refs: Vec<&[u8]> = keys_for_query.iter().map(|k| k.as_bytes()).collect();
-        store.mget(&refs)
+        store.mget_in_db(db, &refs)
     })
     .await;
 
@@ -373,6 +424,10 @@ async fn handle_exists(
     if let Err(resp) = check_auth(&state, &headers, &params, "/exists") {
         return resp;
     }
+    let db = match parse_db_param(&state.store, &params) {
+        Ok(db) => db,
+        Err(resp) => return resp,
+    };
     let Some(keys_param) = params.get("keys").filter(|s| !s.is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -403,7 +458,7 @@ async fn handle_exists(
     let store = Arc::clone(&state.store);
     let res = tokio::task::spawn_blocking(move || {
         let refs: Vec<&[u8]> = valid_keys.iter().map(|k| k.as_bytes()).collect();
-        store.exists_with_error(&refs)
+        store.exists_with_error_in_db(db, &refs)
     })
     .await;
 
@@ -433,6 +488,10 @@ async fn handle_ttl(
     if let Err(resp) = check_auth(&state, &headers, &params, "/ttl") {
         return resp;
     }
+    let db = match parse_db_param(&state.store, &params) {
+        Ok(db) => db,
+        Err(resp) => return resp,
+    };
     let key = params.get("key").map(|s| s.trim()).unwrap_or("");
     if key.is_empty() {
         return (
@@ -444,10 +503,12 @@ async fn handle_ttl(
 
     let store = Arc::clone(&state.store);
     let key_owned = key.to_string();
-    let res = tokio::task::spawn_blocking(move || store.ttl(key_owned.as_bytes())).await;
+    let res =
+        tokio::task::spawn_blocking(move || store.ttl_with_error_in_db(db, key_owned.as_bytes()))
+            .await;
 
     match res {
-        Ok((ttl, exists, has_ttl)) => {
+        Ok(Ok((ttl, exists, has_ttl))) => {
             let ttl_seconds: i64 = if !exists {
                 -2
             } else if !has_ttl {
@@ -461,6 +522,52 @@ async fn handle_ttl(
                     "key": key,
                     "ttl_seconds": ttl_seconds,
                 })),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => {
+            warn!(key, error = %err, "http ttl failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_status(
+    State(state): State<HttpApiState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &params, "/status") {
+        return resp;
+    }
+
+    let store = Arc::clone(&state.store);
+    let uptime_seconds = state.started.elapsed().as_secs();
+    let res = tokio::task::spawn_blocking(move || store.status()).await;
+
+    match res {
+        Ok(Ok(store_status)) => (
+            StatusCode::OK,
+            Json(HttpStatusResponse {
+                uptime_seconds,
+                store: store_status,
+            }),
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            warn!(error = %err, "http status failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err })),
             )
                 .into_response()
         }
@@ -537,6 +644,7 @@ mod tests {
             auth_keys: Arc::new(vec!["valid-key".to_string()]),
             concurrency_limit: Arc::new(Semaphore::new(4)),
             request_timeout: Duration::from_secs(5),
+            started: Instant::now(),
         };
         let empty_params = HashMap::new();
 
@@ -583,6 +691,7 @@ mod tests {
             auth_keys: Arc::new(Vec::new()),
             concurrency_limit: Arc::new(Semaphore::new(8)),
             request_timeout: Duration::from_millis(30),
+            started: Instant::now(),
         };
         let timeout_router = Router::new()
             .route(
@@ -620,6 +729,7 @@ mod tests {
             auth_keys: Arc::new(Vec::new()),
             concurrency_limit: Arc::new(Semaphore::new(1)),
             request_timeout: Duration::from_secs(5),
+            started: Instant::now(),
         };
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
         let release_notify = Arc::new(tokio::sync::Notify::new());

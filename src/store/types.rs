@@ -51,9 +51,13 @@ impl Default for ExpirationConfig {
     }
 }
 
+pub const DEFAULT_DATABASES: usize = 16;
+pub const MAX_DATABASES: usize = 256;
+
 #[derive(Debug, Clone, Default)]
 pub struct StoreOptions {
     pub write_rate_mib: usize,
+    pub databases: usize,
     pub expiration: ExpirationConfig,
     pub tuning: Option<RocksDBTuning>,
 }

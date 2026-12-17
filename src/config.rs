@@ -38,6 +38,7 @@ pub struct Config {
     pub active_expire_cycle_budget_ms: i32,
     pub active_expire_max_deletes_per_cycle: i32,
     pub requirepass: String,
+    pub databases: usize,
     pub maxclients: usize,
     pub workers: usize,
     pub profile: bool,
@@ -70,6 +71,7 @@ impl Default for Config {
             active_expire_cycle_budget_ms: 10,
             active_expire_max_deletes_per_cycle: 1000,
             requirepass: String::new(),
+            databases: 16,
             maxclients: 1024,
             workers,
             profile: true,
@@ -252,6 +254,19 @@ impl Config {
                     cfg.active_expire_max_deletes_per_cycle = v;
                 }
                 "requirepass" => cfg.requirepass = value,
+                "databases" => {
+                    let v: i64 = value
+                        .parse()
+                        .map_err(|_| parse_err(&path_str, line_no, "invalid databases"))?;
+                    if !(1..=256).contains(&v) {
+                        return Err(parse_err(
+                            &path_str,
+                            line_no,
+                            "databases must be between 1 and 256",
+                        ));
+                    }
+                    cfg.databases = v as usize;
+                }
                 "maxclients" => {
                     let v: i64 = value
                         .parse()

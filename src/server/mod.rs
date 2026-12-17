@@ -132,6 +132,7 @@ impl Server {
         let mut reader = AsyncReader::new(read_half);
         let mut writer = AsyncWriter::new(write_half);
         let mut authenticated = self.cfg.requirepass.is_empty();
+        let mut current_db: usize = 0;
         let mut resp_buf = Vec::with_capacity(256);
 
         loop {
@@ -201,23 +202,31 @@ impl Server {
 
                 let srv = Arc::clone(self);
                 let auth_in = authenticated;
+                let db_in = current_db;
                 let mut buf = std::mem::take(&mut resp_buf);
                 let exec_res = tokio::task::spawn_blocking(move || {
                     let mut auth_flag = auth_in;
+                    let mut db_flag = db_in;
                     let quit = {
                         let mut sync_writer = Writer::unbuffered(&mut buf);
-                        let quit = srv.execute(&mut sync_writer, &args, &mut auth_flag);
+                        let quit = srv.execute_in_db(
+                            &mut sync_writer,
+                            &args,
+                            &mut auth_flag,
+                            &mut db_flag,
+                        );
                         let _ = sync_writer.flush();
                         quit
                     };
-                    (buf, auth_flag, quit)
+                    (buf, auth_flag, db_flag, quit)
                 })
                 .await;
 
                 match exec_res {
-                    Ok((buf, new_auth, quit)) => {
+                    Ok((buf, new_auth, new_db, quit)) => {
                         resp_buf = buf;
                         authenticated = new_auth;
+                        current_db = new_db;
                         quit
                     }
                     Err(_) => return,
@@ -225,7 +234,12 @@ impl Server {
             } else {
                 // Pure-memory commands run directly on the async task without blocking pool overhead.
                 let mut sync_writer = Writer::unbuffered(&mut resp_buf);
-                let quit = self.execute(&mut sync_writer, &args, &mut authenticated);
+                let quit = self.execute_in_db(
+                    &mut sync_writer,
+                    &args,
+                    &mut authenticated,
+                    &mut current_db,
+                );
                 let _ = sync_writer.flush();
                 quit
             };

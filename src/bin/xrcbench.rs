@@ -22,6 +22,7 @@ const HISTOGRAM_BUCKETS: usize = 64 * 64;
 struct CommonOptions {
     addr: String,
     password: String,
+    db: usize,
     prefix: String,
     key_width: usize,
     start_key: i64,
@@ -42,6 +43,7 @@ impl Default for CommonOptions {
         Self {
             addr: "127.0.0.1:6666".to_string(),
             password: env::var("XRC_PASSWORD").unwrap_or_default(),
+            db: 0,
             prefix: "xrc:".to_string(),
             key_width: 12,
             start_key: 0,
@@ -62,6 +64,7 @@ impl Default for CommonOptions {
 #[derive(Serialize)]
 struct ResultConfig {
     addr: String,
+    db: usize,
     prefix: String,
     key_width: usize,
     start_key: i64,
@@ -313,7 +316,7 @@ struct RespClient {
 }
 
 impl RespClient {
-    fn dial(addr: &str, password: &str, timeout: Duration) -> io::Result<Self> {
+    fn dial(addr: &str, password: &str, db: usize, timeout: Duration) -> io::Result<Self> {
         let sock_addr = addr
             .to_socket_addrs()?
             .next()
@@ -330,6 +333,12 @@ impl RespClient {
             client
                 .command(&[b"AUTH", password.as_bytes()])
                 .map_err(|e| io::Error::new(e.kind(), format!("AUTH failed: {}", e)))?;
+        }
+        if db > 0 {
+            let db_str = db.to_string();
+            client
+                .command(&[b"SELECT", db_str.as_bytes()])
+                .map_err(|e| io::Error::new(e.kind(), format!("SELECT {} failed: {}", db, e)))?;
         }
         Ok(client)
     }
@@ -500,6 +509,7 @@ fn parse_common_flag(flag: &str, val: &str, options: &mut CommonOptions) -> Resu
     match flag {
         "addr" => options.addr = val.to_string(),
         "password" => options.password = val.to_string(),
+        "db" => options.db = val.parse().map_err(|_| "invalid db")?,
         "prefix" => options.prefix = val.to_string(),
         "key-width" => options.key_width = val.parse().map_err(|_| "invalid key-width")?,
         "start-key" => options.start_key = val.parse().map_err(|_| "invalid start-key")?,
@@ -607,14 +617,15 @@ fn run_load(args: &[String]) -> Result<(), String> {
         let ab = Arc::clone(&abort);
         let fe = Arc::clone(&first_err);
         handles.push(thread::spawn(move || {
-            let mut client = match RespClient::dial(&opts.addr, &opts.password, opts.timeout) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    set_first_err(&fe, format!("worker {} connect: {}", worker_id, e));
-                    ab.store(true, Ordering::Relaxed);
-                    return;
-                }
-            };
+            let mut client =
+                match RespClient::dial(&opts.addr, &opts.password, opts.db, opts.timeout) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        set_first_err(&fe, format!("worker {} connect: {}", worker_id, e));
+                        ab.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                };
 
             loop {
                 if ab.load(Ordering::Relaxed) {
@@ -636,7 +647,7 @@ fn run_load(args: &[String]) -> Result<(), String> {
                 let mut last_err = None;
                 for _attempt in 0..3 {
                     if client.is_none() {
-                        match RespClient::dial(&opts.addr, &opts.password, opts.timeout) {
+                        match RespClient::dial(&opts.addr, &opts.password, opts.db, opts.timeout) {
                             Ok(c) => client = Some(c),
                             Err(e) => {
                                 last_err = Some(e);
@@ -816,6 +827,7 @@ fn run_workload(args: &[String]) -> Result<(), String> {
             let mut client = RespClient::dial(
                 &opts.common.addr,
                 &opts.common.password,
+                opts.common.db,
                 opts.common.timeout,
             )
             .ok();
@@ -829,6 +841,7 @@ fn run_workload(args: &[String]) -> Result<(), String> {
                     client = RespClient::dial(
                         &opts.common.addr,
                         &opts.common.password,
+                        opts.common.db,
                         opts.common.timeout,
                     )
                     .ok();
@@ -880,6 +893,7 @@ fn run_workload(args: &[String]) -> Result<(), String> {
                     client = RespClient::dial(
                         &opts.common.addr,
                         &opts.common.password,
+                        opts.common.db,
                         opts.common.timeout,
                     )
                     .ok();
@@ -1095,6 +1109,7 @@ fn options_duration_nanos(d: Duration) -> u128 {
 fn make_result_config(options: &CommonOptions, keys: i64, value_bytes: usize) -> ResultConfig {
     ResultConfig {
         addr: options.addr.clone(),
+        db: options.db,
         prefix: options.prefix.clone(),
         key_width: options.key_width,
         start_key: options.start_key,
@@ -1350,6 +1365,9 @@ mod tests {
                                             let _ = w.write_all(b"-WRONGPASS bad\r\n");
                                         }
                                     }
+                                    "SELECT" if authed => {
+                                        let _ = w.write_all(b"+OK\r\n");
+                                    }
                                     "SET" if authed => {
                                         st.lock().unwrap().insert(args[1].clone(), args[2].clone());
                                         let _ = w.write_all(b"+OK\r\n");
@@ -1494,6 +1512,7 @@ mod tests {
             "-key-width=8".to_string(),
             "-start-key=5".to_string(),
             "-password=pw".to_string(),
+            "-db=3".to_string(),
             "-output=out.json".to_string(),
         ];
         let mut opts = CommonOptions::default();
@@ -1502,6 +1521,7 @@ mod tests {
             let (flag, val) = next_flag_value(&args, &mut idx).unwrap();
             assert!(parse_common_flag(&flag, &val, &mut opts).unwrap());
         }
+        assert_eq!(opts.db, 3);
         assert_eq!(validate_common(&opts).unwrap(), (100, 256));
 
         let mut bad_idx = 0;
@@ -1540,12 +1560,14 @@ mod tests {
         let run_out = out_dir.join("run.json");
         let run_zipf_out = out_dir.join("run_zipf.json");
 
-        // 1. Load with AUTH, TTL, pipeline, and file output
+        // 1. Load with AUTH, DB selection, TTL, pipeline, and file output
         let load_args: Vec<String> = [
             "-addr",
             &addr,
             "-password",
             "secret",
+            "-db",
+            "2",
             "-keys",
             "40",
             "-value-size",

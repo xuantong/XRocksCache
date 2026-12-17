@@ -15,7 +15,8 @@ Chinese documentation is available in [README.md](README.md).
 ## Current features
 
 - Server binary: `xrockscache` (benchmark tool: `xrcbench`)
-- Protocol: common Redis RESP2 commands + optional read-only HTTP API (`/get`, `/mget`, `/exists`, `/ttl`, `/health`; see [HTTP API guide](docs/http-api_EN.md))
+- Protocol: common Redis RESP2 commands + optional read-only HTTP API (`/get`, `/mget`, `/exists`, `/ttl`, `/status`, `/health`; see [HTTP API guide](docs/http-api_EN.md))
+- Multi-database isolation: Redis-style multi-DB support (`databases` in config, default `16`, range `1..256`), with each DB physically isolated under `<dir>/rocksdb/db<N>` (`db1+` opened lazily on first write, sharing one Block Cache and unified disk watermarks); select via `SELECT <index>` in RESP, `?db=<index>` in HTTP API, or `-db <index>` in `xrcbench`
 - Commands: `GET`, `MGET`, `SET`, `MSET`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `PING`, `ECHO`, `AUTH`, `HELLO`, `QUIT`, `SELECT`, `INFO`, `DBSIZE`, `CLIENT`, `COMMAND`
 - Production storage: RocksDB with LZ4, leveled compaction, blob files, blob GC, and a TTL compaction filter
 - Limits: key <= 512KiB, value <= 5MiB, write TTL <= 15 days
@@ -69,6 +70,9 @@ cargo test
 redis-cli -p 6666 PING
 redis-cli -p 6666 SET hello world EX 60
 redis-cli -p 6666 GET hello
+# Switch to db 1 (stored independently under <dir>/rocksdb/db1)
+redis-cli -p 6666 -n 1 SET hello world_db1 EX 60
+redis-cli -p 6666 -n 1 GET hello
 ```
 
 ## Historical baselines

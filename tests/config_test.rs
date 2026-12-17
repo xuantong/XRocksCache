@@ -43,6 +43,7 @@ http-port 8081\n",
 #[test]
 fn test_write_rate_config() {
     assert_eq!(Config::default().write_rate_mib, 35);
+    assert_eq!(Config::default().databases, 16);
     let dir = tempdir().unwrap();
     for bad in ["0", "-1", "1025", "bad"] {
         let path = dir.path().join(format!("bad_{}.conf", bad));
@@ -53,6 +54,22 @@ fn test_write_rate_config() {
     fs::write(&ok_path, "write-rate-mib 20\n").unwrap();
     let cfg = Config::load(&ok_path).unwrap();
     assert_eq!(cfg.write_rate_mib, 20);
+
+    for bad_db in ["0", "-1", "257", "abc"] {
+        let path = dir.path().join(format!("bad_db_{}.conf", bad_db));
+        fs::write(&path, format!("databases {}\n", bad_db)).unwrap();
+        assert!(
+            Config::load(&path).is_err(),
+            "accepted databases {}",
+            bad_db
+        );
+    }
+    for ok_db in [1usize, 16, 256] {
+        let path = dir.path().join(format!("ok_db_{}.conf", ok_db));
+        fs::write(&path, format!("databases {}\n", ok_db)).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.databases, ok_db);
+    }
 }
 
 #[test]

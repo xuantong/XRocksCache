@@ -39,6 +39,17 @@ impl Server {
         args: &[Vec<u8>],
         authenticated: &mut bool,
     ) -> bool {
+        let mut current_db = 0usize;
+        self.execute_in_db(w, args, authenticated, &mut current_db)
+    }
+
+    pub fn execute_in_db<W: Write>(
+        &self,
+        w: &mut Writer<W>,
+        args: &[Vec<u8>],
+        authenticated: &mut bool,
+        current_db: &mut usize,
+    ) -> bool {
         if args.is_empty() {
             return false;
         }
@@ -84,41 +95,52 @@ impl Server {
                 let _ = w.simple_string("OK");
                 return true;
             }
-            "GET" => self.cmd_get(w, args),
-            "MGET" => self.cmd_mget(w, args),
-            "SET" => self.cmd_set(w, args),
-            "MSET" => self.cmd_mset(w, args),
-            "DEL" => self.cmd_del(w, args),
-            "EXISTS" => self.cmd_exists(w, args),
-            "EXPIRE" => self.cmd_expire(w, args, Duration::from_secs(1)),
-            "PEXPIRE" => self.cmd_expire(w, args, Duration::from_millis(1)),
-            "TTL" => self.cmd_ttl(w, args, Duration::from_secs(1)),
-            "PTTL" => self.cmd_ttl(w, args, Duration::from_millis(1)),
+            "GET" => self.cmd_get(w, args, *current_db),
+            "MGET" => self.cmd_mget(w, args, *current_db),
+            "SET" => self.cmd_set(w, args, *current_db),
+            "MSET" => self.cmd_mset(w, args, *current_db),
+            "DEL" => self.cmd_del(w, args, *current_db),
+            "EXISTS" => self.cmd_exists(w, args, *current_db),
+            "EXPIRE" => self.cmd_expire(w, args, *current_db, Duration::from_secs(1)),
+            "PEXPIRE" => self.cmd_expire(w, args, *current_db, Duration::from_millis(1)),
+            "TTL" => self.cmd_ttl(w, args, *current_db, Duration::from_secs(1)),
+            "PTTL" => self.cmd_ttl(w, args, *current_db, Duration::from_millis(1)),
             "DBSIZE" => {
-                let _ = w.integer(self.store.dbsize());
+                let _ = w.integer(self.store.dbsize_in_db(*current_db));
             }
             "INFO" => self.cmd_info(w),
-            "SELECT" => {
-                if args.len() == 2 && args[1] == b"0" {
-                    let _ = w.simple_string("OK");
-                } else {
-                    let _ = w.error("ERR XRocksCache only supports database 0");
-                }
-            }
+            "SELECT" => self.cmd_select(w, args, current_db),
             "COMMAND" => {
                 let _ = w.array_len(0);
             }
             "CLIENT" => self.cmd_client(w, args),
-            "INCR" => self.cmd_incr_by(w, args, 1),
-            "DECR" => self.cmd_incr_by(w, args, -1),
-            "INCRBY" => self.cmd_incr_by_arg(w, args, 1),
-            "DECRBY" => self.cmd_incr_by_arg(w, args, -1),
+            "INCR" => self.cmd_incr_by(w, args, *current_db, 1),
+            "DECR" => self.cmd_incr_by(w, args, *current_db, -1),
+            "INCRBY" => self.cmd_incr_by_arg(w, args, *current_db, 1),
+            "DECRBY" => self.cmd_incr_by_arg(w, args, *current_db, -1),
             _ => {
                 let name = String::from_utf8_lossy(&args[0]);
                 let _ = w.error(&format!("ERR unknown command '{}'", name));
             }
         }
         false
+    }
+
+    fn cmd_select<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], current_db: &mut usize) {
+        if args.len() != 2 {
+            let _ = w.error("ERR wrong number of arguments for 'select' command");
+            return;
+        }
+        let Some(idx) = parse_i64(&args[1]) else {
+            let _ = w.error("ERR value is not an integer or out of range");
+            return;
+        };
+        if idx < 0 || (idx as usize) >= self.store.databases() {
+            let _ = w.error("ERR DB index is out of range");
+            return;
+        }
+        *current_db = idx as usize;
+        let _ = w.simple_string("OK");
     }
 
     fn cmd_auth<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], authenticated: &mut bool) {
@@ -143,12 +165,12 @@ impl Server {
         let _ = w.simple_string("OK");
     }
 
-    fn cmd_get<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+    fn cmd_get<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
         if args.len() != 2 {
             let _ = w.error("ERR wrong number of arguments for 'get' command");
             return;
         }
-        match self.store.get_with_error(&args[1]) {
+        match self.store.get_with_error_in_db(db, &args[1]) {
             Ok(Some(value)) => {
                 let _ = w.bulk_bytes(&value);
             }
@@ -161,7 +183,7 @@ impl Server {
         }
     }
 
-    fn cmd_mget<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+    fn cmd_mget<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
         if args.len() < 2 {
             let _ = w.error("ERR wrong number of arguments for 'mget' command");
             return;
@@ -171,7 +193,7 @@ impl Server {
             return;
         }
         let keys: Vec<&[u8]> = args[1..].iter().map(|k| k.as_slice()).collect();
-        match self.store.mget(&keys) {
+        match self.store.mget_in_db(db, &keys) {
             Ok(values) => {
                 let _ = w.array_len(values.len());
                 for val in values {
@@ -191,7 +213,7 @@ impl Server {
         }
     }
 
-    fn cmd_set<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+    fn cmd_set<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
         if args.len() < 3 {
             let _ = w.error("ERR wrong number of arguments for 'set' command");
             return;
@@ -268,7 +290,7 @@ impl Server {
 
         let want_get = opts.get;
         let has_mode = opts.mode != SetMode::Always;
-        match self.store.set(&args[1], &args[2], opts) {
+        match self.store.set_in_db(db, &args[1], &args[2], opts) {
             Ok((old, stored)) => {
                 if want_get {
                     match old {
@@ -293,7 +315,7 @@ impl Server {
         }
     }
 
-    fn cmd_mset<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+    fn cmd_mset<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
         if args.len() < 3 || args.len() % 2 == 0 {
             let _ = w.error("ERR wrong number of arguments for 'mset' command");
             return;
@@ -304,20 +326,20 @@ impl Server {
             pairs.push((args[i].as_slice(), args[i + 1].as_slice()));
             i += 2;
         }
-        if let Err(err) = self.store.mset(&pairs) {
+        if let Err(err) = self.store.mset_in_db(db, &pairs) {
             let _ = w.error(&format_err(&err));
             return;
         }
         let _ = w.simple_string("OK");
     }
 
-    fn cmd_del<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+    fn cmd_del<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
         if args.len() < 2 {
             let _ = w.error("ERR wrong number of arguments for 'del' command");
             return;
         }
         let keys: Vec<&[u8]> = args[1..].iter().map(|k| k.as_slice()).collect();
-        match self.store.del(&keys) {
+        match self.store.del_in_db(db, &keys) {
             Ok(n) => {
                 let _ = w.integer(n);
             }
@@ -327,13 +349,13 @@ impl Server {
         }
     }
 
-    fn cmd_exists<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>]) {
+    fn cmd_exists<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
         if args.len() < 2 {
             let _ = w.error("ERR wrong number of arguments for 'exists' command");
             return;
         }
         let keys: Vec<&[u8]> = args[1..].iter().map(|k| k.as_slice()).collect();
-        match self.store.exists_with_error(&keys) {
+        match self.store.exists_with_error_in_db(db, &keys) {
             Ok(n) => {
                 let _ = w.integer(n);
             }
@@ -343,7 +365,7 @@ impl Server {
         }
     }
 
-    fn cmd_expire<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], unit: Duration) {
+    fn cmd_expire<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize, unit: Duration) {
         if args.len() != 3 {
             let _ = w.error("ERR wrong number of arguments for expire command");
             return;
@@ -361,7 +383,7 @@ impl Server {
             n = 0;
         }
         let ttl = Duration::from_nanos((n as u64).saturating_mul(unit.as_nanos() as u64));
-        match self.store.expire(&args[1], ttl) {
+        match self.store.expire_in_db(db, &args[1], ttl) {
             Ok(true) => {
                 let _ = w.integer(1);
             }
@@ -374,12 +396,12 @@ impl Server {
         }
     }
 
-    fn cmd_ttl<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], unit: Duration) {
+    fn cmd_ttl<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize, unit: Duration) {
         if args.len() != 2 {
             let _ = w.error("ERR wrong number of arguments for ttl command");
             return;
         }
-        match self.store.ttl_with_error(&args[1]) {
+        match self.store.ttl_with_error_in_db(db, &args[1]) {
             Ok((_, false, _)) => {
                 let _ = w.integer(-2);
             }
@@ -399,6 +421,23 @@ impl Server {
     fn cmd_info<W: Write>(&self, w: &mut Writer<W>) {
         let stats = self.store.stats();
         let get_stat = |k: &str| stats.get(k).map(String::as_str).unwrap_or("");
+        let keyspace_lines = match self.store.status() {
+            Ok(st) => {
+                let mut ks = String::new();
+                for idx in 0..st.databases {
+                    let name = format!("db{}", idx);
+                    if let Some(keys) = st.db_keys.get(&name) {
+                        ks.push_str(&format!("{}:keys={},expires=0\r\n", name, keys));
+                    }
+                }
+                ks
+            }
+            Err(_) => format!(
+                "db0:keys={},expires={}\r\n",
+                get_stat("keys"),
+                get_stat("expires")
+            ),
+        };
         let mut body = format!(
             "# Server\r\n\
 xrockscache_version:{}\r\n\
@@ -406,9 +445,11 @@ uptime_in_seconds:{}\r\n\
 connected_clients:{}\r\n\
 \r\n\
 # Keyspace\r\n\
-db0:keys={},expires={}\r\n\
+{}\
 \r\n\
 # XRocksCache\r\n\
+databases:{}\r\n\
+active_databases:{}\r\n\
 max_key_bytes:{}\r\n\
 max_value_bytes:{}\r\n\
 max_ttl_seconds:{}\r\n\
@@ -444,8 +485,9 @@ active_expire_max_deletes_per_cycle:{}\r\n",
             self.version,
             self.started.elapsed().as_secs(),
             self.active.load(Ordering::SeqCst),
-            get_stat("keys"),
-            get_stat("expires"),
+            keyspace_lines,
+            get_stat("databases"),
+            get_stat("active_databases"),
             get_stat("max_key"),
             get_stat("max_value"),
             get_stat("max_ttl_sec"),
@@ -480,6 +522,10 @@ active_expire_max_deletes_per_cycle:{}\r\n",
             get_stat("active_expire_max_deletes_cycle"),
         );
         for key in [
+            "get_hits",
+            "get_misses",
+            "get_hit_ratio",
+            "disk_watermark_level",
             "disk_usage_bytes",
             "disk_free_bytes",
             "disk_reserve_bytes",
@@ -525,12 +571,12 @@ active_expire_max_deletes_per_cycle:{}\r\n",
         let _ = w.error("ERR unsupported CLIENT subcommand");
     }
 
-    fn cmd_incr_by<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], delta: i64) {
+    fn cmd_incr_by<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize, delta: i64) {
         if args.len() != 2 {
             let _ = w.error("ERR wrong number of arguments for increment command");
             return;
         }
-        match self.store.incr_by(&args[1], delta) {
+        match self.store.incr_by_in_db(db, &args[1], delta) {
             Ok(v) => {
                 let _ = w.integer(v);
             }
@@ -540,7 +586,7 @@ active_expire_max_deletes_per_cycle:{}\r\n",
         }
     }
 
-    fn cmd_incr_by_arg<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], sign: i64) {
+    fn cmd_incr_by_arg<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize, sign: i64) {
         if args.len() != 3 {
             let _ = w.error("ERR wrong number of arguments for increment command");
             return;
@@ -553,7 +599,7 @@ active_expire_max_deletes_per_cycle:{}\r\n",
             let _ = w.error("ERR value is not an integer or out of range");
             return;
         }
-        match self.store.incr_by(&args[1], sign * delta) {
+        match self.store.incr_by_in_db(db, &args[1], sign * delta) {
             Ok(v) => {
                 let _ = w.integer(v);
             }

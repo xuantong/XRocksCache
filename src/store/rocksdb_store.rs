@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,12 +11,14 @@ use rocksdb::{
     BlockBasedOptions, Cache, DBCompactionStyle, DBCompressionType, FlushOptions, Options,
     ReadOptions, WriteBatch, WriteOptions, DB,
 };
+use serde::Serialize;
 use tracing::{error, info, warn};
 
 use crate::store::sysinfo::detect_disk_free_bytes;
 use crate::store::tuning::{build_rocksdb_tuning, detect_resource_profile, RocksDBTuning, MIB};
 use crate::store::types::{
-    SetMode, SetOptions, StoreOptions, MAX_KEY_BYTES, MAX_TTL, MAX_VALUE_BYTES,
+    SetMode, SetOptions, StoreOptions, DEFAULT_DATABASES, MAX_DATABASES, MAX_KEY_BYTES, MAX_TTL,
+    MAX_VALUE_BYTES,
 };
 use crate::store::write_limit::WriteLimiter;
 
@@ -67,15 +70,64 @@ impl DiskStopSignal {
     }
 }
 
+struct DbTable {
+    closed: bool,
+    dbs: Vec<Option<DB>>,
+}
+
 pub struct Store {
     write_limiter: WriteLimiter,
-    lifecycle: RwLock<Option<DB>>,
+    lifecycle: RwLock<DbTable>,
+    block_cache: Cache,
+    databases: usize,
     stripes: Box<[Mutex<()>; NUM_STRIPES]>,
     dir: PathBuf,
     tuning: RocksDBTuning,
     disk_state: Arc<Mutex<DiskState>>,
     disk_stop: Arc<DiskStopSignal>,
     disk_thread: Mutex<Option<JoinHandle<()>>>,
+    get_hits: AtomicU64,
+    get_misses: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreStatus {
+    pub state: &'static str,
+    pub databases: usize,
+    pub active_databases: usize,
+    pub db_keys: BTreeMap<String, u64>,
+    pub keys_estimate: u64,
+    pub live_data_bytes: u64,
+    pub get_hits: u64,
+    pub get_misses: u64,
+    pub get_hit_ratio: f64,
+    pub disk_watermark_level: &'static str,
+    pub disk_usage_bytes: u64,
+    pub disk_free_bytes: u64,
+    pub disk_budget_bytes: u64,
+    pub disk_usage_ratio: f64,
+    pub disk_warn_watermark_bytes: u64,
+    pub disk_slowdown_watermark_bytes: u64,
+    pub disk_reject_watermark_bytes: u64,
+    pub disk_reserve_bytes: u64,
+    pub disk_sample_failed: bool,
+    pub write_rate_bytes_sec: i64,
+    pub rocksdb_compression: String,
+    pub rocksdb_memtable_bytes: u64,
+    pub rocksdb_immutable_memtables: u64,
+    pub rocksdb_l0_files: String,
+    pub rocksdb_pending_compaction_bytes: u64,
+    pub rocksdb_num_running_compactions: u64,
+    pub rocksdb_num_running_flushes: u64,
+    pub rocksdb_background_errors: u64,
+    pub rocksdb_oldest_sst_age_sec: i64,
+    pub rocksdb_block_cache_bytes: u64,
+    pub rocksdb_write_buffer_bytes: u64,
+    pub rocksdb_blob_files_enabled: bool,
+    pub rocksdb_blob_gc_enabled: bool,
+    pub max_key_bytes: usize,
+    pub max_value_bytes: usize,
+    pub max_ttl_seconds: u64,
 }
 
 struct StripeGuards<'a> {
@@ -97,6 +149,15 @@ impl Store {
         if opts.write_rate_mib < 1 || opts.write_rate_mib > 1024 {
             return Err("invalid write rate".to_string());
         }
+        if opts.databases == 0 {
+            opts.databases = DEFAULT_DATABASES;
+        }
+        if opts.databases > MAX_DATABASES {
+            return Err(format!(
+                "invalid databases: must be between 1 and {}",
+                MAX_DATABASES
+            ));
+        }
 
         let base_dir = if dir.as_ref().as_os_str().is_empty() {
             PathBuf::from("data")
@@ -110,89 +171,30 @@ impl Store {
             _ => build_rocksdb_tuning(detect_resource_profile(&base_dir)),
         };
 
-        let db_path = base_dir.join("rocksdb");
-        fs::create_dir_all(&db_path).map_err(|e| e.to_string())?;
+        let db_root = base_dir.join("rocksdb");
+        fs::create_dir_all(&db_root).map_err(|e| e.to_string())?;
 
-        let mut db_opts = Options::default();
-        db_opts.create_if_missing(true);
+        let block_cache = Cache::new_lru_cache(tuning.block_cache_size_bytes as usize);
+        let databases = opts.databases;
+        let mut dbs: Vec<Option<DB>> = (0..databases).map(|_| None).collect();
 
-        // Apply broad RocksDB presets first, then apply XRocksCache's explicit auto-tuned values.
-        db_opts.optimize_for_point_lookup(tuning.block_cache_size_bytes / MIB);
-        db_opts.optimize_level_style_compaction(
-            (tuning.write_buffer_size_bytes * tuning.max_write_buffer_number as u64) as usize,
-        );
-
-        let mut table_opts = BlockBasedOptions::default();
-        let cache = Cache::new_lru_cache(tuning.block_cache_size_bytes as usize);
-        table_opts.set_block_cache(&cache);
-        table_opts.set_cache_index_and_filter_blocks(true);
-        table_opts.set_bloom_filter(10.0, false);
-        db_opts.set_block_based_table_factory(&table_opts);
-
-        db_opts.set_max_open_files(256);
-        db_opts.set_max_log_file_size((16 * MIB) as usize);
-        db_opts.set_keep_log_file_num(4);
-        db_opts.set_compression_type(DBCompressionType::Lz4);
-        db_opts.set_bottommost_compression_type(DBCompressionType::Lz4);
-        db_opts.set_compaction_style(DBCompactionStyle::Level);
-        db_opts.set_write_buffer_size(tuning.write_buffer_size_bytes as usize);
-        db_opts.set_max_write_buffer_number(tuning.max_write_buffer_number);
-        db_opts.set_min_write_buffer_number_to_merge(tuning.min_write_buffer_number_to_merge);
-        db_opts.set_target_file_size_base(tuning.target_file_size_base_bytes);
-        db_opts.set_max_background_jobs(tuning.max_background_jobs);
-        db_opts.set_max_subcompactions(tuning.max_subcompactions as u32);
-        db_opts.set_soft_pending_compaction_bytes_limit(
-            tuning.soft_pending_compaction_bytes_limit as usize,
-        );
-        db_opts.set_hard_pending_compaction_bytes_limit(
-            tuning.hard_pending_compaction_bytes_limit as usize,
-        );
-        db_opts.set_periodic_compaction_seconds(tuning.periodic_compaction_seconds as u64);
-
-        if tuning.enable_blob_files {
-            db_opts.set_enable_blob_files(true);
-            db_opts.set_min_blob_size(tuning.min_blob_size_bytes);
-            db_opts.set_blob_file_size(tuning.blob_file_size_bytes);
-            db_opts.set_blob_compression_type(DBCompressionType::Lz4);
-            if tuning.enable_blob_garbage_collection {
-                db_opts.set_enable_blob_gc(true);
-                db_opts.set_blob_gc_age_cutoff(0.25);
-                db_opts.set_blob_gc_force_threshold(0.5);
+        // Always open db0 on startup; reopen any existing db<N> directories so persisted keys
+        // remain immediately visible across restarts. Unopened DBs > 0 are opened lazily on write.
+        for db_idx in 0..databases {
+            let db_path = db_dir_path(&db_root, db_idx);
+            if db_idx == 0 || db_path.is_dir() {
+                fs::create_dir_all(&db_path).map_err(|e| e.to_string())?;
+                let db_opts = build_db_options(&tuning, &block_cache, databases);
+                let db = DB::open(&db_opts, &db_path).map_err(|e| e.to_string())?;
+                dbs[db_idx] = Some(db);
             }
         }
 
-        if tuning.rate_limiter_bytes_per_sec > 0 {
-            db_opts.set_ratelimiter(tuning.rate_limiter_bytes_per_sec as i64, 100 * 1000, 10);
-        }
-
-        // TTL compaction filter handles lazy physical reclamation during compaction.
-        // Read paths still decode expires_at_ms so expiration visibility is always immediate.
-        db_opts.set_compaction_filter(
-            "xrockscache.ttl.compaction_filter",
-            |_level, _key, value| {
-                if value.len() < ENCODED_HEADER_BYTES || value[0..4] != VALUE_MAGIC {
-                    return Decision::Keep;
-                }
-                let expires_at_ms = u64::from_le_bytes(value[8..16].try_into().unwrap());
-                if expires_at_ms == 0 {
-                    return Decision::Keep;
-                }
-                let now_ms = now_unix_ms() as u64;
-                if expires_at_ms <= now_ms {
-                    Decision::Remove
-                } else {
-                    Decision::Keep
-                }
-            },
-        );
-
-        let db = DB::open(&db_opts, &db_path).map_err(|e| e.to_string())?;
-
         let disk_state = Arc::new(Mutex::new(DiskState::default()));
-        refresh_disk_usage(&db_path, &disk_state);
+        refresh_disk_usage(&db_root, &disk_state);
 
         let disk_stop = Arc::new(DiskStopSignal::new());
-        let bg_dir = db_path.clone();
+        let bg_dir = db_root.clone();
         let bg_state = Arc::clone(&disk_state);
         let bg_stop = Arc::clone(&disk_stop);
         let handle = thread::Builder::new()
@@ -211,22 +213,70 @@ impl Store {
             .try_into()
             .unwrap_or_else(|_| unreachable!());
 
-        info!(dir = %db_path.display(), tuning = %tuning, "rocksdb store opened");
+        info!(
+            dir = %db_root.display(),
+            databases,
+            tuning = %tuning,
+            "rocksdb store opened"
+        );
 
         Ok(Self {
             write_limiter: WriteLimiter::new((opts.write_rate_mib as i64) * 1024 * 1024),
-            lifecycle: RwLock::new(Some(db)),
+            lifecycle: RwLock::new(DbTable { closed: false, dbs }),
+            block_cache,
+            databases,
             stripes,
-            dir: db_path,
+            dir: db_root,
             tuning,
             disk_state,
             disk_stop,
             disk_thread: Mutex::new(Some(handle)),
+            get_hits: AtomicU64::new(0),
+            get_misses: AtomicU64::new(0),
         })
     }
 
+    pub fn databases(&self) -> usize {
+        self.databases
+    }
+
+    pub fn validate_db(&self, db: usize) -> Result<(), String> {
+        if db >= self.databases {
+            return Err("ERR DB index is out of range".to_string());
+        }
+        Ok(())
+    }
+
+    fn ensure_db_open(&self, db_idx: usize) -> Result<(), String> {
+        self.validate_db(db_idx)?;
+        {
+            let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            if table.closed {
+                return Err("ERR store closed".to_string());
+            }
+            if table.dbs[db_idx].is_some() {
+                return Ok(());
+            }
+        }
+        let mut table = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        if table.dbs[db_idx].is_some() {
+            return Ok(());
+        }
+        let db_path = db_dir_path(&self.dir, db_idx);
+        fs::create_dir_all(&db_path).map_err(|e| e.to_string())?;
+        let db_opts = build_db_options(&self.tuning, &self.block_cache, self.databases);
+        let opened = DB::open(&db_opts, &db_path).map_err(|e| e.to_string())?;
+        info!(db = db_idx, dir = %db_path.display(), "rocksdb database opened lazily");
+        table.dbs[db_idx] = Some(opened);
+        Ok(())
+    }
+
     pub fn close(&self) -> Result<(), String> {
-        let mut db_guard = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        table.closed = true;
         self.disk_stop.signal();
         if let Some(handle) = self
             .disk_thread
@@ -236,29 +286,36 @@ impl Store {
         {
             let _ = handle.join();
         }
-        // Drop DB handle cleanly.
-        let _ = db_guard.take();
+        // Drop all DB handles cleanly.
+        for slot in table.dbs.iter_mut() {
+            let _ = slot.take();
+        }
         Ok(())
     }
 
     pub fn flush(&self) -> Result<(), String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
         let mut fopts = FlushOptions::default();
         fopts.set_wait(true);
-        db.flush_opt(&fopts).map_err(|e| e.to_string())
+        for db in table.dbs.iter().flatten() {
+            db.flush_opt(&fopts).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn compact_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<(), String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
-        db.compact_range(start, end);
-        if rocks_property_int(db, "rocksdb.background-errors") != 0 {
-            return Err("ERR rocksdb background error".to_string());
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        for db in table.dbs.iter().flatten() {
+            db.compact_range(start, end);
+            if rocks_property_int(db, "rocksdb.background-errors") != 0 {
+                return Err("ERR rocksdb background error".to_string());
+            }
         }
         Ok(())
     }
@@ -267,8 +324,19 @@ impl Store {
         &self,
         key: &[u8],
         value: &[u8],
+        opts: SetOptions,
+    ) -> Result<(Option<Vec<u8>>, bool), String> {
+        self.set_in_db(0, key, value, opts)
+    }
+
+    pub fn set_in_db(
+        &self,
+        db_idx: usize,
+        key: &[u8],
+        value: &[u8],
         mut opts: SetOptions,
     ) -> Result<(Option<Vec<u8>>, bool), String> {
+        self.validate_db(db_idx)?;
         validate_key_value(key, value)?;
         if let Some(ttl) = opts.ttl {
             validate_ttl(ttl)?;
@@ -282,12 +350,16 @@ impl Store {
 
         self.write_limiter
             .wait((key.len() + value.len() + ENCODED_HEADER_BYTES) as i64)?;
+        self.ensure_db_open(db_idx)?;
 
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let db = table.dbs[db_idx]
             .as_ref()
             .ok_or_else(|| "ERR store closed".to_string())?;
-        let _lock = self.lock_keys(&[key]);
+        let _lock = self.lock_keys_in_db(db_idx, &[key]);
 
         let now_ms = now_unix_ms();
 
@@ -337,55 +409,117 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.get_with_error(key).ok().flatten()
+        self.get_with_error_in_db(0, key).ok().flatten()
+    }
+
+    pub fn get_in_db(&self, db_idx: usize, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_with_error_in_db(db_idx, key).ok().flatten()
     }
 
     pub fn get_with_error(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
-        Ok(get_live_record(db, key, now_unix_ms())?.map(|r| r.value))
+        self.get_with_error_in_db(0, key)
+    }
+
+    pub fn get_with_error_in_db(
+        &self,
+        db_idx: usize,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.validate_db(db_idx)?;
+        validate_key_value(key, &[])?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            self.get_misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        };
+        let val = get_live_record(db, key, now_unix_ms())?.map(|r| r.value);
+        if val.is_some() {
+            self.get_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.get_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(val)
     }
 
     pub fn mget(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
-        let _lock = self.lock_keys(keys);
+        self.mget_in_db(0, keys)
+    }
+
+    pub fn mget_in_db(
+        &self,
+        db_idx: usize,
+        keys: &[&[u8]],
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        self.validate_db(db_idx)?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            for key in keys {
+                validate_key_value(key, &[])?;
+            }
+            if !keys.is_empty() {
+                self.get_misses
+                    .fetch_add(keys.len() as u64, Ordering::Relaxed);
+            }
+            return Ok(vec![None; keys.len()]);
+        };
+        let _lock = self.lock_keys_in_db(db_idx, keys);
 
         let now_ms = now_unix_ms();
         let mut results = Vec::with_capacity(keys.len());
         let mut total = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
         for key in keys {
             if let Some(rec) = get_live_record(db, key, now_ms)? {
                 total = total.saturating_add(rec.value.len());
                 if total > 16 * 1024 * 1024 {
                     return Err("ERR MGET response exceeds 16MiB".to_string());
                 }
+                hits += 1;
                 results.push(Some(rec.value));
             } else {
+                misses += 1;
                 results.push(None);
             }
+        }
+        if hits > 0 {
+            self.get_hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses > 0 {
+            self.get_misses.fetch_add(misses, Ordering::Relaxed);
         }
         Ok(results)
     }
 
     pub fn mset(&self, pairs: &[(&[u8], &[u8])]) -> Result<(), String> {
+        self.mset_in_db(0, pairs)
+    }
+
+    pub fn mset_in_db(&self, db_idx: usize, pairs: &[(&[u8], &[u8])]) -> Result<(), String> {
+        self.validate_db(db_idx)?;
         let mut total_bytes: i64 = 0;
         for (key, value) in pairs {
             validate_key_value(key, value)?;
             total_bytes += (key.len() + value.len() + ENCODED_HEADER_BYTES) as i64;
         }
         self.write_limiter.wait(total_bytes)?;
+        self.ensure_db_open(db_idx)?;
 
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let db = table.dbs[db_idx]
             .as_ref()
             .ok_or_else(|| "ERR store closed".to_string())?;
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| *k).collect();
-        let _lock = self.lock_keys(&keys);
+        let _lock = self.lock_keys_in_db(db_idx, &keys);
 
         self.ensure_disk_write_allowed()?;
 
@@ -400,12 +534,23 @@ impl Store {
     }
 
     pub fn del(&self, keys: &[&[u8]]) -> Result<i64, String> {
+        self.del_in_db(0, keys)
+    }
+
+    pub fn del_in_db(&self, db_idx: usize, keys: &[&[u8]]) -> Result<i64, String> {
+        self.validate_db(db_idx)?;
         // DEL is kept as a recovery path under disk pressure and bypasses write-rate limiting.
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
-        let _lock = self.lock_keys(keys);
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            for key in keys {
+                validate_key_value(key, &[])?;
+            }
+            return Ok(0);
+        };
+        let _lock = self.lock_keys_in_db(db_idx, keys);
 
         let mut batch = WriteBatch::default();
         let mut seen: HashSet<&[u8]> = HashSet::with_capacity(keys.len());
@@ -430,15 +575,26 @@ impl Store {
     }
 
     pub fn exists(&self, keys: &[&[u8]]) -> i64 {
-        self.exists_with_error(keys).unwrap_or(0)
+        self.exists_with_error_in_db(0, keys).unwrap_or(0)
     }
 
     pub fn exists_with_error(&self, keys: &[&[u8]]) -> Result<i64, String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
-        let _lock = self.lock_keys(keys);
+        self.exists_with_error_in_db(0, keys)
+    }
+
+    pub fn exists_with_error_in_db(&self, db_idx: usize, keys: &[&[u8]]) -> Result<i64, String> {
+        self.validate_db(db_idx)?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            for key in keys {
+                validate_key_value(key, &[])?;
+            }
+            return Ok(0);
+        };
+        let _lock = self.lock_keys_in_db(db_idx, keys);
 
         let mut count = 0i64;
         let now_ms = now_unix_ms();
@@ -451,15 +607,23 @@ impl Store {
     }
 
     pub fn expire(&self, key: &[u8], ttl: Duration) -> Result<bool, String> {
+        self.expire_in_db(0, key, ttl)
+    }
+
+    pub fn expire_in_db(&self, db_idx: usize, key: &[u8], ttl: Duration) -> Result<bool, String> {
+        self.validate_db(db_idx)?;
         validate_key_value(key, &[])?;
         validate_ttl(ttl)?;
 
         if ttl.is_zero() {
-            let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-            let db = guard
-                .as_ref()
-                .ok_or_else(|| "ERR store closed".to_string())?;
-            let _lock = self.lock_keys(&[key]);
+            let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            if table.closed {
+                return Err("ERR store closed".to_string());
+            }
+            let Some(db) = table.dbs[db_idx].as_ref() else {
+                return Ok(false);
+            };
+            let _lock = self.lock_keys_in_db(db_idx, &[key]);
             if get_live_record(db, key, now_unix_ms())?.is_none() {
                 return Ok(false);
             }
@@ -470,10 +634,13 @@ impl Store {
         // Observe current value size before sleeping on write_limiter so we charge the actual
         // record size instead of the 5MiB worst case, and never sleep while holding a stripe lock.
         let mut charged = {
-            let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-            let db = guard
-                .as_ref()
-                .ok_or_else(|| "ERR store closed".to_string())?;
+            let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            if table.closed {
+                return Err("ERR store closed".to_string());
+            }
+            let Some(db) = table.dbs[db_idx].as_ref() else {
+                return Ok(false);
+            };
             let Some(rec) = get_live_record(db, key, now_unix_ms())? else {
                 return Ok(false);
             };
@@ -483,11 +650,14 @@ impl Store {
 
         loop {
             let needed = {
-                let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-                let db = guard
-                    .as_ref()
-                    .ok_or_else(|| "ERR store closed".to_string())?;
-                let _lock = self.lock_keys(&[key]);
+                let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+                if table.closed {
+                    return Err("ERR store closed".to_string());
+                }
+                let Some(db) = table.dbs[db_idx].as_ref() else {
+                    return Ok(false);
+                };
+                let _lock = self.lock_keys_in_db(db_idx, &[key]);
                 let now_ms = now_unix_ms();
                 let Some(rec) = get_live_record(db, key, now_ms)? else {
                     return Ok(false);
@@ -508,15 +678,28 @@ impl Store {
     }
 
     pub fn ttl(&self, key: &[u8]) -> (Duration, bool, bool) {
-        self.ttl_with_error(key)
+        self.ttl_with_error_in_db(0, key)
             .unwrap_or((Duration::ZERO, false, false))
     }
 
     pub fn ttl_with_error(&self, key: &[u8]) -> Result<(Duration, bool, bool), String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
-            .as_ref()
-            .ok_or_else(|| "ERR store closed".to_string())?;
+        self.ttl_with_error_in_db(0, key)
+    }
+
+    pub fn ttl_with_error_in_db(
+        &self,
+        db_idx: usize,
+        key: &[u8],
+    ) -> Result<(Duration, bool, bool), String> {
+        self.validate_db(db_idx)?;
+        validate_key_value(key, &[])?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            return Ok((Duration::ZERO, false, false));
+        };
         let now_ms = now_unix_ms();
         let Some(rec) = get_live_record(db, key, now_ms)? else {
             return Ok((Duration::ZERO, false, false));
@@ -532,15 +715,25 @@ impl Store {
     }
 
     pub fn incr_by(&self, key: &[u8], delta: i64) -> Result<i64, String> {
+        self.incr_by_in_db(0, key, delta)
+    }
+
+    pub fn incr_by_in_db(&self, db_idx: usize, key: &[u8], delta: i64) -> Result<i64, String> {
+        self.validate_db(db_idx)?;
         validate_key_value(key, &[])?;
         self.write_limiter
             .wait((key.len() + 20 + ENCODED_HEADER_BYTES) as i64)?;
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let db = guard
+        self.ensure_db_open(db_idx)?;
+
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let db = table.dbs[db_idx]
             .as_ref()
             .ok_or_else(|| "ERR store closed".to_string())?;
 
-        let _lock = self.lock_keys(&[key]);
+        let _lock = self.lock_keys_in_db(db_idx, &[key]);
         let now_ms = now_unix_ms();
         let (current, mut expires_at) = match get_live_record(db, key, now_ms)? {
             Some(rec) => {
@@ -568,23 +761,69 @@ impl Store {
     }
 
     pub fn dbsize(&self) -> i64 {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let Some(db) = guard.as_ref() else {
+        self.dbsize_in_db(0)
+    }
+
+    pub fn dbsize_in_db(&self, db_idx: usize) -> i64 {
+        if db_idx >= self.databases {
+            return 0;
+        }
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return 0;
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
             return 0;
         };
         rocks_property_int(db, "rocksdb.estimate-num-keys") as i64
     }
 
-    pub fn stats(&self) -> BTreeMap<String, String> {
-        let guard = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-        let Some(db) = guard.as_ref() else {
-            return BTreeMap::new();
-        };
+    pub fn status(&self) -> Result<StoreStatus, String> {
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
 
-        let keys = rocks_property_int(db, "rocksdb.estimate-num-keys");
-        let live_data_size = rocks_property_int(db, "rocksdb.estimate-live-data-size");
-        let pending_compaction =
-            rocks_property_int(db, "rocksdb.estimate-pending-compaction-bytes");
+        let mut active_databases = 0usize;
+        let mut db_keys = BTreeMap::new();
+        let mut keys_estimate = 0u64;
+        let mut live_data_bytes = 0u64;
+        let mut pending_compaction = 0u64;
+        let mut memtable_bytes = 0u64;
+        let mut immutable_memtables = 0u64;
+        let mut l0_files_total = 0u64;
+        let mut running_compactions = 0u64;
+        let mut running_flushes = 0u64;
+        let mut background_errors = 0u64;
+
+        for (idx, slot) in table.dbs.iter().enumerate() {
+            let Some(db) = slot.as_ref() else {
+                continue;
+            };
+            active_databases += 1;
+            let k = rocks_property_int(db, "rocksdb.estimate-num-keys");
+            db_keys.insert(format!("db{}", idx), k);
+            keys_estimate = keys_estimate.saturating_add(k);
+            live_data_bytes = live_data_bytes
+                .saturating_add(rocks_property_int(db, "rocksdb.estimate-live-data-size"));
+            pending_compaction = pending_compaction.saturating_add(rocks_property_int(
+                db,
+                "rocksdb.estimate-pending-compaction-bytes",
+            ));
+            memtable_bytes = memtable_bytes
+                .saturating_add(rocks_property_int(db, "rocksdb.cur-size-all-mem-tables"));
+            immutable_memtables = immutable_memtables
+                .saturating_add(rocks_property_int(db, "rocksdb.num-immutable-mem-table"));
+            l0_files_total = l0_files_total
+                .saturating_add(rocks_property_int(db, "rocksdb.num-files-at-level0"));
+            running_compactions = running_compactions
+                .saturating_add(rocks_property_int(db, "rocksdb.num-running-compactions"));
+            running_flushes = running_flushes
+                .saturating_add(rocks_property_int(db, "rocksdb.num-running-flushes"));
+            background_errors = background_errors
+                .saturating_add(rocks_property_int(db, "rocksdb.background-errors"));
+        }
+
         let (usage, free, failed, oldest_sst_age) = {
             let ds = self.disk_state.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -594,48 +833,130 @@ impl Store {
                 ds.oldest_sst_age_seconds,
             )
         };
+        let (_, wm_raw) = self.current_disk_watermark();
+        let disk_watermark_level = if wm_raw.is_empty() { "normal" } else { wm_raw };
+
+        let get_hits = self.get_hits.load(Ordering::Relaxed);
+        let get_misses = self.get_misses.load(Ordering::Relaxed);
+        let total_gets = get_hits.saturating_add(get_misses);
+        let get_hit_ratio = if total_gets == 0 {
+            0.0
+        } else {
+            (get_hits as f64) / (total_gets as f64)
+        };
+        let disk_usage_ratio = if self.tuning.disk_budget_bytes == 0 {
+            0.0
+        } else {
+            (usage as f64) / (self.tuning.disk_budget_bytes as f64)
+        };
+
+        Ok(StoreStatus {
+            state: "ok",
+            databases: self.databases,
+            active_databases,
+            db_keys,
+            keys_estimate,
+            live_data_bytes,
+            get_hits,
+            get_misses,
+            get_hit_ratio,
+            disk_watermark_level,
+            disk_usage_bytes: usage,
+            disk_free_bytes: free,
+            disk_budget_bytes: self.tuning.disk_budget_bytes,
+            disk_usage_ratio,
+            disk_warn_watermark_bytes: self.tuning.disk_warn_watermark_bytes,
+            disk_slowdown_watermark_bytes: self.tuning.disk_slowdown_watermark_bytes,
+            disk_reject_watermark_bytes: self.tuning.disk_reject_watermark_bytes,
+            disk_reserve_bytes: self.tuning.disk_reserve_bytes,
+            disk_sample_failed: failed,
+            write_rate_bytes_sec: self.write_limiter.bytes_per_second(),
+            rocksdb_compression: self.tuning.compression.clone(),
+            rocksdb_memtable_bytes: memtable_bytes,
+            rocksdb_immutable_memtables: immutable_memtables,
+            rocksdb_l0_files: l0_files_total.to_string(),
+            rocksdb_pending_compaction_bytes: pending_compaction,
+            rocksdb_num_running_compactions: running_compactions,
+            rocksdb_num_running_flushes: running_flushes,
+            rocksdb_background_errors: background_errors,
+            rocksdb_oldest_sst_age_sec: oldest_sst_age,
+            rocksdb_block_cache_bytes: self.tuning.block_cache_size_bytes,
+            rocksdb_write_buffer_bytes: self.tuning.write_buffer_size_bytes,
+            rocksdb_blob_files_enabled: self.tuning.enable_blob_files,
+            rocksdb_blob_gc_enabled: self.tuning.enable_blob_garbage_collection,
+            max_key_bytes: MAX_KEY_BYTES,
+            max_value_bytes: MAX_VALUE_BYTES,
+            max_ttl_seconds: MAX_TTL.as_secs(),
+        })
+    }
+
+    pub fn stats(&self) -> BTreeMap<String, String> {
+        let Ok(st) = self.status() else {
+            return BTreeMap::new();
+        };
 
         let mut map = BTreeMap::new();
+        map.insert("databases".to_string(), st.databases.to_string());
+        map.insert(
+            "active_databases".to_string(),
+            st.active_databases.to_string(),
+        );
+        map.insert("get_hits".to_string(), st.get_hits.to_string());
+        map.insert("get_misses".to_string(), st.get_misses.to_string());
+        map.insert(
+            "get_hit_ratio".to_string(),
+            format!("{:.4}", st.get_hit_ratio),
+        );
+        map.insert(
+            "disk_watermark_level".to_string(),
+            st.disk_watermark_level.to_string(),
+        );
         map.insert(
             "write_rate_bytes_sec".to_string(),
-            self.write_limiter.bytes_per_second().to_string(),
+            st.write_rate_bytes_sec.to_string(),
         );
-        map.insert("disk_usage_bytes".to_string(), usage.to_string());
-        map.insert("disk_free_bytes".to_string(), free.to_string());
+        map.insert(
+            "disk_usage_bytes".to_string(),
+            st.disk_usage_bytes.to_string(),
+        );
+        map.insert(
+            "disk_free_bytes".to_string(),
+            st.disk_free_bytes.to_string(),
+        );
         map.insert(
             "disk_reserve_bytes".to_string(),
-            self.tuning.disk_reserve_bytes.to_string(),
+            st.disk_reserve_bytes.to_string(),
         );
-        map.insert("disk_sample_failed".to_string(), failed.to_string());
+        map.insert(
+            "disk_sample_failed".to_string(),
+            st.disk_sample_failed.to_string(),
+        );
         map.insert(
             "rocksdb_oldest_sst_age_sec".to_string(),
-            oldest_sst_age.to_string(),
+            st.rocksdb_oldest_sst_age_sec.to_string(),
         );
         map.insert(
             "rocksdb_background_errors".to_string(),
-            rocks_property_int(db, "rocksdb.background-errors").to_string(),
+            st.rocksdb_background_errors.to_string(),
         );
         map.insert(
             "rocksdb_immutable_memtables".to_string(),
-            rocks_property_int(db, "rocksdb.num-immutable-mem-table").to_string(),
+            st.rocksdb_immutable_memtables.to_string(),
         );
         map.insert(
             "rocksdb_num_running_compactions".to_string(),
-            rocks_property_int(db, "rocksdb.num-running-compactions").to_string(),
+            st.rocksdb_num_running_compactions.to_string(),
         );
         map.insert(
             "rocksdb_num_running_flushes".to_string(),
-            rocks_property_int(db, "rocksdb.num-running-flushes").to_string(),
+            st.rocksdb_num_running_flushes.to_string(),
         );
         map.insert(
             "rocksdb_memtable_bytes".to_string(),
-            rocks_property_int(db, "rocksdb.cur-size-all-mem-tables").to_string(),
+            st.rocksdb_memtable_bytes.to_string(),
         );
-        map.insert(
-            "rocksdb_l0_files".to_string(),
-            rocks_property_string(db, "rocksdb.num-files-at-level0"),
-        );
-        map.insert("keys".to_string(), keys.to_string());
+        map.insert("rocksdb_l0_files".to_string(), st.rocksdb_l0_files);
+        map.insert("keys".to_string(), st.keys_estimate.to_string());
         map.insert("expires".to_string(), "0".to_string());
         map.insert("expire_buckets".to_string(), "0".to_string());
         map.insert("active_expire_enabled".to_string(), "false".to_string());
@@ -656,23 +977,20 @@ impl Store {
         map.insert("rocksdb_path".to_string(), self.dir.display().to_string());
         map.insert(
             "rocksdb_estimate_live_data_size".to_string(),
-            live_data_size.to_string(),
+            st.live_data_bytes.to_string(),
         );
         map.insert(
             "rocksdb_pending_compaction_bytes".to_string(),
-            pending_compaction.to_string(),
+            st.rocksdb_pending_compaction_bytes.to_string(),
         );
         map.insert(
             "rocksdb_auto_tuned".to_string(),
             self.tuning.auto_tuned.to_string(),
         );
-        map.insert(
-            "rocksdb_compression".to_string(),
-            self.tuning.compression.clone(),
-        );
+        map.insert("rocksdb_compression".to_string(), st.rocksdb_compression);
         map.insert(
             "rocksdb_disk_budget_bytes".to_string(),
-            self.tuning.disk_budget_bytes.to_string(),
+            st.disk_budget_bytes.to_string(),
         );
         map.insert(
             "rocksdb_memory_budget_bytes".to_string(),
@@ -680,11 +998,11 @@ impl Store {
         );
         map.insert(
             "rocksdb_block_cache_bytes".to_string(),
-            self.tuning.block_cache_size_bytes.to_string(),
+            st.rocksdb_block_cache_bytes.to_string(),
         );
         map.insert(
             "rocksdb_write_buffer_bytes".to_string(),
-            self.tuning.write_buffer_size_bytes.to_string(),
+            st.rocksdb_write_buffer_bytes.to_string(),
         );
         map.insert(
             "rocksdb_target_file_size_bytes".to_string(),
@@ -692,7 +1010,7 @@ impl Store {
         );
         map.insert(
             "rocksdb_blob_files_enabled".to_string(),
-            self.tuning.enable_blob_files.to_string(),
+            st.rocksdb_blob_files_enabled.to_string(),
         );
         map.insert(
             "rocksdb_min_blob_size_bytes".to_string(),
@@ -704,7 +1022,7 @@ impl Store {
         );
         map.insert(
             "rocksdb_blob_gc_enabled".to_string(),
-            self.tuning.enable_blob_garbage_collection.to_string(),
+            st.rocksdb_blob_gc_enabled.to_string(),
         );
         map.insert(
             "rocksdb_max_background_jobs".to_string(),
@@ -732,23 +1050,24 @@ impl Store {
         );
         map.insert(
             "disk_warn_watermark_bytes".to_string(),
-            self.tuning.disk_warn_watermark_bytes.to_string(),
+            st.disk_warn_watermark_bytes.to_string(),
         );
         map.insert(
             "disk_slowdown_watermark_bytes".to_string(),
-            self.tuning.disk_slowdown_watermark_bytes.to_string(),
+            st.disk_slowdown_watermark_bytes.to_string(),
         );
         map.insert(
             "disk_reject_watermark_bytes".to_string(),
-            self.tuning.disk_reject_watermark_bytes.to_string(),
+            st.disk_reject_watermark_bytes.to_string(),
         );
         map
     }
 
-    fn lock_keys<'a>(&'a self, keys: &[&[u8]]) -> StripeGuards<'a> {
+    fn lock_keys_in_db<'a>(&'a self, db_idx: usize, keys: &[&[u8]]) -> StripeGuards<'a> {
         let mut used = [false; NUM_STRIPES];
+        let seed = 2_166_136_261u32 ^ (db_idx as u32).wrapping_mul(16_777_619);
         for key in keys {
-            let mut hash: u32 = 2_166_136_261;
+            let mut hash: u32 = seed;
             for &b in *key {
                 hash = (hash ^ b as u32).wrapping_mul(16_777_619);
             }
@@ -856,6 +1175,97 @@ impl Drop for Store {
     }
 }
 
+fn db_dir_path(db_root: &Path, db_idx: usize) -> PathBuf {
+    db_root.join(format!("db{}", db_idx))
+}
+
+fn build_db_options(tuning: &RocksDBTuning, cache: &Cache, databases: usize) -> Options {
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+
+    let per_db_write_buf = if databases > 1 {
+        (tuning.write_buffer_size_bytes / databases.clamp(1, 8) as u64).max(16 * MIB)
+    } else {
+        tuning.write_buffer_size_bytes
+    };
+    let per_db_max_open_files = if databases > 1 {
+        (256 / databases.clamp(1, 4) as i32).max(64)
+    } else {
+        256
+    };
+
+    // Apply broad RocksDB presets first, then apply XRocksCache's explicit auto-tuned values.
+    db_opts.optimize_for_point_lookup(tuning.block_cache_size_bytes / MIB);
+    db_opts.optimize_level_style_compaction(
+        (per_db_write_buf * tuning.max_write_buffer_number as u64) as usize,
+    );
+
+    let mut table_opts = BlockBasedOptions::default();
+    table_opts.set_block_cache(cache);
+    table_opts.set_cache_index_and_filter_blocks(true);
+    table_opts.set_bloom_filter(10.0, false);
+    db_opts.set_block_based_table_factory(&table_opts);
+
+    db_opts.set_max_open_files(per_db_max_open_files);
+    db_opts.set_max_log_file_size((16 * MIB) as usize);
+    db_opts.set_keep_log_file_num(4);
+    db_opts.set_compression_type(DBCompressionType::Lz4);
+    db_opts.set_bottommost_compression_type(DBCompressionType::Lz4);
+    db_opts.set_compaction_style(DBCompactionStyle::Level);
+    db_opts.set_write_buffer_size(per_db_write_buf as usize);
+    db_opts.set_max_write_buffer_number(tuning.max_write_buffer_number);
+    db_opts.set_min_write_buffer_number_to_merge(tuning.min_write_buffer_number_to_merge);
+    db_opts.set_target_file_size_base(tuning.target_file_size_base_bytes);
+    db_opts.set_max_background_jobs(tuning.max_background_jobs);
+    db_opts.set_max_subcompactions(tuning.max_subcompactions as u32);
+    db_opts.set_soft_pending_compaction_bytes_limit(
+        tuning.soft_pending_compaction_bytes_limit as usize,
+    );
+    db_opts.set_hard_pending_compaction_bytes_limit(
+        tuning.hard_pending_compaction_bytes_limit as usize,
+    );
+    db_opts.set_periodic_compaction_seconds(tuning.periodic_compaction_seconds as u64);
+
+    if tuning.enable_blob_files {
+        db_opts.set_enable_blob_files(true);
+        db_opts.set_min_blob_size(tuning.min_blob_size_bytes);
+        db_opts.set_blob_file_size(tuning.blob_file_size_bytes);
+        db_opts.set_blob_compression_type(DBCompressionType::Lz4);
+        if tuning.enable_blob_garbage_collection {
+            db_opts.set_enable_blob_gc(true);
+            db_opts.set_blob_gc_age_cutoff(0.25);
+            db_opts.set_blob_gc_force_threshold(0.5);
+        }
+    }
+
+    if tuning.rate_limiter_bytes_per_sec > 0 {
+        db_opts.set_ratelimiter(tuning.rate_limiter_bytes_per_sec as i64, 100 * 1000, 10);
+    }
+
+    // TTL compaction filter handles lazy physical reclamation during compaction.
+    // Read paths still decode expires_at_ms so expiration visibility is always immediate.
+    db_opts.set_compaction_filter(
+        "xrockscache.ttl.compaction_filter",
+        |_level, _key, value| {
+            if value.len() < ENCODED_HEADER_BYTES || value[0..4] != VALUE_MAGIC {
+                return Decision::Keep;
+            }
+            let expires_at_ms = u64::from_le_bytes(value[8..16].try_into().unwrap());
+            if expires_at_ms == 0 {
+                return Decision::Keep;
+            }
+            let now_ms = now_unix_ms() as u64;
+            if expires_at_ms <= now_ms {
+                Decision::Remove
+            } else {
+                Decision::Keep
+            }
+        },
+    );
+
+    db_opts
+}
+
 fn make_write_options() -> WriteOptions {
     let mut write_opts = WriteOptions::default();
     write_opts.set_no_slowdown(true);
@@ -957,13 +1367,6 @@ fn delete_raw(db: &DB, key: &[u8]) -> Result<(), String> {
 
 fn rocks_property_int(db: &DB, name: &str) -> u64 {
     db.property_int_value(name).ok().flatten().unwrap_or(0)
-}
-
-fn rocks_property_string(db: &DB, name: &str) -> String {
-    db.property_value(name)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "unavailable".to_string())
 }
 
 fn now_unix_ms() -> i64 {

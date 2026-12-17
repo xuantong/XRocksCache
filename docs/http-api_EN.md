@@ -45,13 +45,14 @@ Query the value of a single key.
 
 **Request Parameters**:
 - `key` (required): Key name to query
+- `db` (optional, default `0`): Database index in `0 .. databases - 1`; invalid or out-of-range values return `400 Bad Request`
 
 **Response Examples**:
 
 ```bash
 # Success (key exists)
 curl -H "Authorization: Bearer secret-key-1" \
-  "http://localhost:8080/get?key=mykey"
+  "http://localhost:8080/get?key=mykey&db=0"
 
 {
   "key": "mykey",
@@ -84,6 +85,7 @@ Batch query multiple keys (maximum 64).
 
 **Request Parameters**:
 - `keys` (required): Comma-separated key names, e.g., `key1,key2,key3`
+- `db` (optional, default `0`): Database index (`0 .. databases - 1`)
 
 **Response Example**:
 
@@ -106,6 +108,7 @@ Check if multiple keys exist (maximum 64).
 
 **Request Parameters**:
 - `keys` (required): Comma-separated key names (maximum 64)
+- `db` (optional, default `0`): Database index (`0 .. databases - 1`)
 
 **Response Example**:
 
@@ -124,6 +127,7 @@ Query the remaining TTL of a key (in seconds).
 
 **Request Parameters**:
 - `key` (required): Key name to query
+- `db` (optional, default `0`): Database index (`0 .. databases - 1`)
 
 **Response Example**:
 
@@ -140,6 +144,60 @@ curl -H "Authorization: Bearer secret-key-1" \
 {
   "key": "mykey",
   "ttl_seconds": -1
+}
+```
+
+### GET /status
+
+Query current cache runtime status, read hit ratio, disk watermark level, and RocksDB metrics (uses the same authentication rules as `/get`).
+
+**Response Example**:
+
+```bash
+curl -H "Authorization: Bearer secret-key-1" \
+  "http://localhost:8080/status"
+
+{
+  "uptime_seconds": 3600,
+  "state": "ok",
+  "databases": 16,
+  "active_databases": 2,
+  "db_keys": {
+    "db0": 100000,
+    "db1": 20000
+  },
+  "keys_estimate": 120000,
+  "live_data_bytes": 134217728,
+  "get_hits": 95000,
+  "get_misses": 5000,
+  "get_hit_ratio": 0.95,
+  "disk_watermark_level": "normal",
+  "disk_usage_bytes": 150994944,
+  "disk_free_bytes": 85899345920,
+  "disk_budget_bytes": 85899345920,
+  "disk_usage_ratio": 0.00175,
+  "disk_warn_watermark_bytes": 73014444032,
+  "disk_slowdown_watermark_bytes": 77309411328,
+  "disk_reject_watermark_bytes": 81604378624,
+  "disk_reserve_bytes": 2147483648,
+  "disk_sample_failed": false,
+  "write_rate_bytes_sec": 36700160,
+  "rocksdb_compression": "lz4",
+  "rocksdb_memtable_bytes": 67108864,
+  "rocksdb_immutable_memtables": 0,
+  "rocksdb_l0_files": "1",
+  "rocksdb_pending_compaction_bytes": 0,
+  "rocksdb_num_running_compactions": 0,
+  "rocksdb_num_running_flushes": 0,
+  "rocksdb_background_errors": 0,
+  "rocksdb_oldest_sst_age_sec": 42,
+  "rocksdb_block_cache_bytes": 1749107834,
+  "rocksdb_write_buffer_bytes": 268435456,
+  "rocksdb_blob_files_enabled": true,
+  "rocksdb_blob_gc_enabled": true,
+  "max_key_bytes": 524288,
+  "max_value_bytes": 5242880,
+  "max_ttl_seconds": 1296000
 }
 ```
 
@@ -223,7 +281,7 @@ XROCKSCACHE_HTTP_API_KEYS="key1,key2,key3"
 | Feature | HTTP Interface | RESP Protocol |
 |---------|---------------|---------------|
 | Protocol | HTTP/1.1 JSON | Redis RESP2 |
-| Operations | GET/MGET/EXISTS/TTL | GET/SET/DEL/EXPIRE/... |
+| Operations | GET/MGET/EXISTS/TTL/STATUS/HEALTH | GET/SET/DEL/EXPIRE/INFO/... |
 | Auth | HTTP standard auth | Redis AUTH command |
 | Clients | curl/any HTTP client | redis-cli/Redis client libraries |
 | Performance | Slightly lower (JSON overhead) | High (binary protocol) |

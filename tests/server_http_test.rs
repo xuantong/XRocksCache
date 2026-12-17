@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use xrockscache::config::Config;
 use xrockscache::httpapi::{HttpApiConfig, HttpApiServer};
 use xrockscache::server::Server;
-use xrockscache::store::{SetOptions, Store};
+use xrockscache::store::{SetOptions, Store, StoreOptions};
 
 async fn send_resp(stream: &mut TcpStream, cmd: &str) -> String {
     stream.write_all(cmd.as_bytes()).await.unwrap();
@@ -93,6 +93,10 @@ async fn test_resp_server_end_to_end() {
 
     let reply = send_resp(&mut conn, "*1\r\n$4\r\nINFO\r\n").await;
     assert!(reply.contains("xrockscache_version:0.3.0-rust-test"));
+    assert!(reply.contains("get_hits:1"));
+    assert!(reply.contains("get_misses:0"));
+    assert!(reply.contains("get_hit_ratio:1.0000"));
+    assert!(reply.contains("disk_watermark_level:normal"));
 
     let reply = send_resp(&mut conn, "*1\r\n$4\r\nQUIT\r\n").await;
     assert_eq!(reply, "+OK\r\n");
@@ -219,7 +223,7 @@ async fn test_http_api_readonly_and_auth() {
     assert!(res.starts_with("HTTP/1.1 400"));
     assert!(res.contains("maximum 64 allowed"));
 
-    // Unauthenticated requests to /mget, /exists, /ttl -> 401
+    // Unauthenticated requests to /mget, /exists, /ttl, /status -> 401
     assert!(http_get(addr, "/mget?keys=hello", None)
         .await
         .starts_with("HTTP/1.1 401"));
@@ -229,6 +233,18 @@ async fn test_http_api_readonly_and_auth() {
     assert!(http_get(addr, "/ttl?key=hello", None)
         .await
         .starts_with("HTTP/1.1 401"));
+    assert!(http_get(addr, "/status", None)
+        .await
+        .starts_with("HTTP/1.1 401"));
+
+    // Authenticated /status -> 200 JSON with cache status, hit/miss, and disk watermark
+    let status_res = http_get(addr, "/status", Some("Authorization: Bearer k-valid")).await;
+    assert!(status_res.starts_with("HTTP/1.1 200"));
+    assert!(status_res.contains("\"state\":\"ok\""));
+    assert!(status_res.contains("\"disk_watermark_level\":\"normal\""));
+    assert!(status_res.contains("\"get_hits\":3"));
+    assert!(status_res.contains("\"rocksdb_compression\":\"lz4\""));
+    assert!(status_res.contains("\"uptime_seconds\":"));
 
     let _ = tx.send(true);
     handle.await.unwrap().unwrap();
@@ -288,12 +304,24 @@ async fn test_resp_all_commands_and_error_branches() {
     assert_eq!(run_cmd(&["AUTH", "default", "pw"], &mut auth).0, "+OK\r\n");
     assert!(auth);
 
-    // PING with message, ECHO error, SELECT error, CLIENT subcommands
+    // PING with message, ECHO error, SELECT validation, CLIENT subcommands
     assert_eq!(run_cmd(&["PING", "yo"], &mut auth).0, "$2\r\nyo\r\n");
     assert!(run_cmd(&["ECHO"], &mut auth)
         .0
         .starts_with("-ERR wrong number"));
-    assert!(run_cmd(&["SELECT", "1"], &mut auth).0.starts_with("-ERR"));
+    assert_eq!(run_cmd(&["SELECT", "1"], &mut auth).0, "+OK\r\n");
+    assert!(run_cmd(&["SELECT"], &mut auth)
+        .0
+        .starts_with("-ERR wrong number"));
+    assert!(run_cmd(&["SELECT", "abc"], &mut auth)
+        .0
+        .starts_with("-ERR value is not an integer"));
+    assert!(run_cmd(&["SELECT", "-1"], &mut auth)
+        .0
+        .starts_with("-ERR DB index is out of range"));
+    assert!(run_cmd(&["SELECT", "16"], &mut auth)
+        .0
+        .starts_with("-ERR DB index is out of range"));
     assert_eq!(
         run_cmd(&["CLIENT", "SETINFO", "LIB-NAME", "x"], &mut auth).0,
         "+OK\r\n"
@@ -642,7 +670,14 @@ async fn test_http_api_all_endpoints_and_error_paths() {
     assert!(ttl_noexp.starts_with("HTTP/1.1 200"));
     assert!(ttl_noexp.contains("\"ttl_seconds\":-1"));
 
-    // Close store -> /get, /mget, /exists return 500
+    // /status works without auth when auth_keys is empty
+    let status_ok = http_get(addr, "/status", None).await;
+    assert!(status_ok.starts_with("HTTP/1.1 200"));
+    assert!(status_ok.contains("\"get_hits\":2"));
+    assert!(status_ok.contains("\"get_misses\":2"));
+    assert!(status_ok.contains("\"disk_watermark_level\":\"normal\""));
+
+    // Close store -> /get, /mget, /exists, /ttl, /status return 500
     store.close().unwrap();
     assert!(http_get(addr, "/get?key=k1", None)
         .await
@@ -653,7 +688,185 @@ async fn test_http_api_all_endpoints_and_error_paths() {
     assert!(http_get(addr, "/exists?keys=k1", None)
         .await
         .starts_with("HTTP/1.1 500"));
+    assert!(http_get(addr, "/ttl?key=k1", None)
+        .await
+        .starts_with("HTTP/1.1 500"));
+    assert!(http_get(addr, "/status", None)
+        .await
+        .starts_with("HTTP/1.1 500"));
 
     let _ = tx.send(true);
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_db_resp_and_http_isolation() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(
+        Store::open_with_options(
+            dir.path(),
+            StoreOptions {
+                databases: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut cfg = Config::default();
+    cfg.dir = dir.path().display().to_string();
+    cfg.databases = 4;
+
+    let resp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let resp_addr = resp_listener.local_addr().unwrap();
+    let (resp_tx, resp_rx) = watch::channel(false);
+    let srv = Server::new(cfg, Arc::clone(&store), "0.3.0-multidb-test");
+    let resp_handle = tokio::spawn(async move { srv.serve(resp_listener, resp_rx).await });
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let (http_tx, mut http_rx) = watch::channel(false);
+    let api = HttpApiServer::new(HttpApiConfig {
+        bind: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        store: Arc::clone(&store),
+        auth_keys: Vec::new(),
+    });
+    let router = api.router();
+    let http_handle = tokio::spawn(async move {
+        axum::serve(http_listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = http_rx.wait_for(|v| *v).await;
+            })
+            .await
+    });
+
+    // Two independent RESP connections: c1 stays on db0, c2 switches to db1.
+    let mut c1 = TcpStream::connect(resp_addr).await.unwrap();
+    let mut c2 = TcpStream::connect(resp_addr).await.unwrap();
+
+    assert_eq!(
+        send_resp(&mut c1, &encode_resp(&["SET", "k", "v0"])).await,
+        "+OK\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c1, &encode_resp(&["INCR", "cnt"])).await,
+        ":1\r\n"
+    );
+
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["SELECT", "1"])).await,
+        "+OK\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["SET", "k", "v1", "EX", "120"])).await,
+        "+OK\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["MSET", "m1", "a", "m2", "b"])).await,
+        "+OK\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["INCR", "cnt"])).await,
+        ":1\r\n"
+    );
+
+    // Verify per-connection DB isolation
+    assert_eq!(
+        send_resp(&mut c1, &encode_resp(&["GET", "k"])).await,
+        "$2\r\nv0\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["GET", "k"])).await,
+        "$2\r\nv1\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c1, &encode_resp(&["GET", "m1"])).await,
+        "$-1\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["GET", "m1"])).await,
+        "$1\r\na\r\n"
+    );
+
+    // Out-of-range SELECT preserves previous selection (db1)
+    assert!(send_resp(&mut c2, &encode_resp(&["SELECT", "4"]))
+        .await
+        .starts_with("-ERR DB index is out of range"));
+    assert_eq!(
+        send_resp(&mut c2, &encode_resp(&["GET", "k"])).await,
+        "$2\r\nv1\r\n"
+    );
+
+    // INFO reports databases, active_databases, db0, db1
+    let info = send_resp(&mut c1, &encode_resp(&["INFO"])).await;
+    assert!(info.contains("databases:4"));
+    assert!(info.contains("active_databases:2"));
+    assert!(info.contains("db0:keys="));
+    assert!(info.contains("db1:keys="));
+
+    // HTTP API ?db= queries
+    let g0 = http_get(http_addr, "/get?key=k", None).await;
+    assert!(g0.starts_with("HTTP/1.1 200") && g0.contains("\"value\":\"v0\""));
+
+    let g0_explicit = http_get(http_addr, "/get?key=k&db=0", None).await;
+    assert!(g0_explicit.starts_with("HTTP/1.1 200") && g0_explicit.contains("\"value\":\"v0\""));
+
+    let g1 = http_get(http_addr, "/get?key=k&db=1", None).await;
+    assert!(g1.starts_with("HTTP/1.1 200") && g1.contains("\"value\":\"v1\""));
+
+    let g2 = http_get(http_addr, "/get?key=k&db=2", None).await;
+    assert!(g2.starts_with("HTTP/1.1 404"));
+
+    // Invalid / out-of-range ?db= -> 400
+    for bad_path in [
+        "/get?key=k&db=4",
+        "/get?key=k&db=-1",
+        "/get?key=k&db=abc",
+        "/mget?keys=k&db=4",
+        "/exists?keys=k&db=4",
+        "/ttl?key=k&db=4",
+    ] {
+        let r = http_get(http_addr, bad_path, None).await;
+        assert!(
+            r.starts_with("HTTP/1.1 400"),
+            "expected 400 for {}, got {}",
+            bad_path,
+            r
+        );
+    }
+
+    let mg1 = http_get(http_addr, "/mget?keys=k,m1&db=1", None).await;
+    assert!(
+        mg1.starts_with("HTTP/1.1 200")
+            && mg1.contains("\"value\":\"v1\"")
+            && mg1.contains("\"value\":\"a\"")
+    );
+
+    let ex1 = http_get(http_addr, "/exists?keys=k,m1&db=1", None).await;
+    assert!(ex1.starts_with("HTTP/1.1 200") && ex1.contains("\"count\":2"));
+
+    let ex0 = http_get(http_addr, "/exists?keys=k,m1&db=0", None).await;
+    assert!(ex0.starts_with("HTTP/1.1 200") && ex0.contains("\"count\":1"));
+
+    let ttl1 = http_get(http_addr, "/ttl?key=k&db=1", None).await;
+    assert!(ttl1.starts_with("HTTP/1.1 200") && !ttl1.contains("\"ttl_seconds\":-2"));
+
+    let ttl2 = http_get(http_addr, "/ttl?key=k&db=2", None).await;
+    assert!(ttl2.starts_with("HTTP/1.1 200") && ttl2.contains("\"ttl_seconds\":-2"));
+
+    let status = http_get(http_addr, "/status", None).await;
+    assert!(status.starts_with("HTTP/1.1 200"));
+    assert!(status.contains("\"databases\":4"));
+    assert!(status.contains("\"active_databases\":2"));
+    assert!(status.contains("\"db0\":"));
+    assert!(status.contains("\"db1\":"));
+
+    drop(c1);
+    drop(c2);
+    let _ = resp_tx.send(true);
+    let _ = http_tx.send(true);
+    resp_handle.await.unwrap().unwrap();
+    http_handle.await.unwrap().unwrap();
+    store.close().unwrap();
 }

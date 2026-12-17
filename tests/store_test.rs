@@ -142,7 +142,18 @@ fn test_store_crud_ttl_and_compaction() {
     store.flush().unwrap();
     store.compact_range(None, None).unwrap();
 
-    // Stats populated
+    // Stats & structured status snapshot populated
+    let st = store.status().unwrap();
+    assert_eq!(st.state, "ok");
+    assert_eq!(st.rocksdb_compression, "lz4");
+    assert_eq!(st.disk_watermark_level, "normal");
+    assert!(st.get_hits >= 5);
+    assert!(st.get_misses >= 3);
+    assert!(st.get_hit_ratio > 0.0 && st.get_hit_ratio < 1.0);
+    assert_eq!(st.max_key_bytes, MAX_KEY_BYTES);
+    assert_eq!(st.max_value_bytes, MAX_VALUE_BYTES);
+    assert_eq!(st.max_ttl_seconds, MAX_TTL.as_secs());
+
     let stats = store.stats();
     assert_eq!(
         stats.get("rocksdb_compression").map(String::as_str),
@@ -152,9 +163,22 @@ fn test_store_crud_ttl_and_compaction() {
         stats.get("active_expire_enabled").map(String::as_str),
         Some("false")
     );
+    assert_eq!(
+        stats.get("disk_watermark_level").map(String::as_str),
+        Some("normal")
+    );
+    assert_eq!(
+        stats.get("get_hits").map(String::as_str),
+        Some(st.get_hits.to_string().as_str())
+    );
+    assert_eq!(
+        stats.get("get_misses").map(String::as_str),
+        Some(st.get_misses.to_string().as_str())
+    );
 
     store.close().unwrap();
     assert!(store.get_with_error(b"k1").is_err());
+    assert!(store.status().is_err());
 }
 
 #[test]
@@ -349,4 +373,146 @@ fn test_store_edge_cases_decode_tuning_and_write_limiter() {
     assert!(store.stats().is_empty());
     assert!(store.flush().is_err());
     assert!(store.compact_range(None, None).is_err());
+}
+
+#[test]
+fn test_multi_db_isolation_lazy_open_and_persistence() {
+    let dir = tempdir().unwrap();
+
+    // Reject invalid databases count (> MAX_DATABASES)
+    assert!(Store::open_with_options(
+        dir.path(),
+        StoreOptions {
+            databases: 257,
+            ..Default::default()
+        }
+    )
+    .is_err());
+
+    {
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions {
+                databases: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.databases(), 4);
+
+        let rocks_root = dir.path().join("rocksdb");
+        assert!(rocks_root.join("db0").is_dir());
+        assert!(!rocks_root.join("db1").exists());
+        assert!(!rocks_root.join("db2").exists());
+
+        // Read/no-op operations on unopened valid db2 must succeed without creating files.
+        assert!(store.get_in_db(2, b"k").is_none());
+        assert_eq!(
+            store.mget_in_db(2, &[b"k1", b"k2"]).unwrap(),
+            vec![None, None]
+        );
+        assert_eq!(store.exists_with_error_in_db(2, &[b"k1"]).unwrap(), 0);
+        assert_eq!(store.del_in_db(2, &[b"k1"]).unwrap(), 0);
+        assert!(!store
+            .expire_in_db(2, b"k1", Duration::from_secs(60))
+            .unwrap());
+        assert!(!store.expire_in_db(2, b"k1", Duration::ZERO).unwrap());
+        assert_eq!(
+            store.ttl_with_error_in_db(2, b"k1").unwrap(),
+            (Duration::ZERO, false, false)
+        );
+        assert_eq!(store.dbsize_in_db(2), 0);
+        assert_eq!(store.dbsize_in_db(99), 0);
+        assert!(!rocks_root.join("db2").exists());
+
+        // Write isolated values under the same key in db0 and db1.
+        store
+            .set_in_db(0, b"shared", b"v0", SetOptions::default())
+            .unwrap();
+        store
+            .set_in_db(1, b"shared", b"v1", SetOptions::default())
+            .unwrap();
+        assert!(rocks_root.join("db1").is_dir());
+        assert!(!rocks_root.join("db2").exists());
+
+        assert_eq!(
+            store.get_in_db(0, b"shared").as_deref(),
+            Some(b"v0".as_slice())
+        );
+        assert_eq!(
+            store.get_in_db(1, b"shared").as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert!(store.get_in_db(2, b"shared").is_none());
+
+        // MSET / INCRBY / EXPIRE / DEL in db1 do not leak to db0.
+        store
+            .mset_in_db(1, &[(b"m1", b"a"), (b"m2", b"b")])
+            .unwrap();
+        assert_eq!(store.incr_by_in_db(1, b"cnt", 10).unwrap(), 10);
+        assert_eq!(store.incr_by_in_db(0, b"cnt", 1).unwrap(), 1);
+        assert!(store
+            .expire_in_db(1, b"m1", Duration::from_secs(120))
+            .unwrap());
+        assert_eq!(store.del_in_db(1, &[b"m2"]).unwrap(), 1);
+        assert_eq!(
+            store.exists_with_error_in_db(1, &[b"m1", b"m2"]).unwrap(),
+            1
+        );
+        assert_eq!(store.exists_with_error_in_db(0, &[b"m1"]).unwrap(), 0);
+
+        // Out-of-range db index rejected across all operations.
+        assert!(store
+            .set_in_db(4, b"k", b"v", SetOptions::default())
+            .is_err());
+        assert!(store.get_with_error_in_db(4, b"k").is_err());
+        assert!(store.mget_in_db(4, &[b"k"]).is_err());
+        assert!(store.mset_in_db(4, &[(b"k", b"v")]).is_err());
+        assert!(store.del_in_db(4, &[b"k"]).is_err());
+        assert!(store.exists_with_error_in_db(4, &[b"k"]).is_err());
+        assert!(store
+            .expire_in_db(4, b"k", Duration::from_secs(10))
+            .is_err());
+        assert!(store.ttl_with_error_in_db(4, b"k").is_err());
+        assert!(store.incr_by_in_db(4, b"k", 1).is_err());
+
+        // Status reflects total configured DBs and active opened DBs.
+        store.flush().unwrap();
+        let st = store.status().unwrap();
+        assert_eq!(st.databases, 4);
+        assert_eq!(st.active_databases, 2);
+        assert!(st.db_keys.contains_key("db0"));
+        assert!(st.db_keys.contains_key("db1"));
+        assert!(!st.db_keys.contains_key("db2"));
+
+        store.close().unwrap();
+    }
+
+    // Reopen and verify persisted db0 & db1 are automatically restored while db2 remains absent.
+    let reopened = Store::open_with_options(
+        dir.path(),
+        StoreOptions {
+            databases: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.get_in_db(0, b"shared").as_deref(),
+        Some(b"v0".as_slice())
+    );
+    assert_eq!(
+        reopened.get_in_db(1, b"shared").as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert_eq!(
+        reopened.get_in_db(1, b"cnt").as_deref(),
+        Some(b"10".as_slice())
+    );
+    let st = reopened.status().unwrap();
+    assert_eq!(st.databases, 4);
+    assert_eq!(st.active_databases, 2);
+    assert!(st.db_keys.contains_key("db0"));
+    assert!(st.db_keys.contains_key("db1"));
+    reopened.close().unwrap();
 }
