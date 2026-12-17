@@ -1,0 +1,23 @@
+[Unit]
+Description=XRocksCache - Low-cost high-speed disk-backed read cache
+Documentation=https://github.com/xuantong/XRocksCache
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xrockscache
+Group=xrockscache
+EnvironmentFile=-/etc/xrockscache/xrockscache.env
+WorkingDirectory=/data/xrockscache
+ExecStart=/usr/local/xrockscache/bin/xrockscache -c /etc/xrockscache/xrockscache.conf
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=40
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
