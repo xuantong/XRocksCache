@@ -303,23 +303,28 @@ impl Store {
             return Ok((None, true));
         }
 
-        let (old, old_expires_at, exists) = get_with_expire_at(db, key, now_ms)?;
+        let existing = get_live_record(db, key, now_ms)?;
         match opts.mode {
             SetMode::NX => {
-                if exists {
-                    return Ok((old, false));
+                if let Some(rec) = existing {
+                    return Ok((Some(rec.value), false));
                 }
             }
             SetMode::XX => {
-                if !exists {
+                if existing.is_none() {
                     return Ok((None, false));
                 }
             }
             SetMode::Always => {}
         }
 
-        let expires_at = if opts.keep_ttl && exists && old_expires_at > 0 {
-            old_expires_at
+        let expires_at = if let Some(old_exp) = existing
+            .as_ref()
+            .filter(|_| opts.keep_ttl)
+            .map(|r| r.expires_at_ms)
+            .filter(|&exp| exp > 0)
+        {
+            old_exp
         } else if let Some(ttl) = opts.ttl.filter(|d| !d.is_zero()) {
             now_ms.saturating_add(ttl.as_millis() as i64)
         } else {
@@ -328,7 +333,7 @@ impl Store {
 
         self.ensure_disk_write_allowed()?;
         put_raw(db, key, &encode_value(value, expires_at))?;
-        Ok((old, true))
+        Ok((existing.map(|r| r.value), true))
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -340,12 +345,7 @@ impl Store {
         let db = guard
             .as_ref()
             .ok_or_else(|| "ERR store closed".to_string())?;
-        let (value, _, exists) = get_with_expire_at(db, key, now_unix_ms())?;
-        if exists {
-            Ok(value)
-        } else {
-            Ok(None)
-        }
+        Ok(get_live_record(db, key, now_unix_ms())?.map(|r| r.value))
     }
 
     pub fn mget(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
@@ -359,14 +359,12 @@ impl Store {
         let mut results = Vec::with_capacity(keys.len());
         let mut total = 0usize;
         for key in keys {
-            let (value, _, exists) = get_with_expire_at(db, key, now_ms)?;
-            if exists {
-                let v = value.unwrap_or_default();
-                total = total.saturating_add(v.len());
+            if let Some(rec) = get_live_record(db, key, now_ms)? {
+                total = total.saturating_add(rec.value.len());
                 if total > 16 * 1024 * 1024 {
                     return Err("ERR MGET response exceeds 16MiB".to_string());
                 }
-                results.push(Some(v));
+                results.push(Some(rec.value));
             } else {
                 results.push(None);
             }
@@ -418,8 +416,7 @@ impl Store {
             if !seen.insert(*key) {
                 continue;
             }
-            let (_, _, exists) = get_with_expire_at(db, key, now_ms)?;
-            if !exists {
+            if get_live_record(db, key, now_ms)?.is_none() {
                 continue;
             }
             batch.delete(key);
@@ -446,8 +443,7 @@ impl Store {
         let mut count = 0i64;
         let now_ms = now_unix_ms();
         for key in keys {
-            let (_, _, exists) = get_with_expire_at(db, key, now_ms)?;
-            if exists {
+            if get_live_record(db, key, now_ms)?.is_some() {
                 count += 1;
             }
         }
@@ -464,8 +460,7 @@ impl Store {
                 .as_ref()
                 .ok_or_else(|| "ERR store closed".to_string())?;
             let _lock = self.lock_keys(&[key]);
-            let (_, _, exists) = get_with_expire_at(db, key, now_unix_ms())?;
-            if !exists {
+            if get_live_record(db, key, now_unix_ms())?.is_none() {
                 return Ok(false);
             }
             delete_raw(db, key)?;
@@ -479,11 +474,10 @@ impl Store {
             let db = guard
                 .as_ref()
                 .ok_or_else(|| "ERR store closed".to_string())?;
-            let (value, _, exists) = get_with_expire_at(db, key, now_unix_ms())?;
-            if !exists {
+            let Some(rec) = get_live_record(db, key, now_unix_ms())? else {
                 return Ok(false);
-            }
-            key.len() + value.as_ref().map_or(0, Vec::len) + ENCODED_HEADER_BYTES
+            };
+            key.len() + rec.value.len() + ENCODED_HEADER_BYTES
         };
         self.write_limiter.wait(charged as i64)?;
 
@@ -495,16 +489,14 @@ impl Store {
                     .ok_or_else(|| "ERR store closed".to_string())?;
                 let _lock = self.lock_keys(&[key]);
                 let now_ms = now_unix_ms();
-                let (value, _, exists) = get_with_expire_at(db, key, now_ms)?;
-                if !exists {
+                let Some(rec) = get_live_record(db, key, now_ms)? else {
                     return Ok(false);
-                }
-                let value = value.unwrap_or_default();
-                let actual = key.len() + value.len() + ENCODED_HEADER_BYTES;
+                };
+                let actual = key.len() + rec.value.len() + ENCODED_HEADER_BYTES;
                 if actual <= charged {
                     self.ensure_disk_write_allowed()?;
                     let expires_at = now_ms.saturating_add(ttl.as_millis() as i64);
-                    put_raw(db, key, &encode_value(&value, expires_at))?;
+                    put_raw(db, key, &encode_value(&rec.value, expires_at))?;
                     return Ok(true);
                 }
                 actual
@@ -526,14 +518,13 @@ impl Store {
             .as_ref()
             .ok_or_else(|| "ERR store closed".to_string())?;
         let now_ms = now_unix_ms();
-        let (_, expires_at, exists) = get_with_expire_at(db, key, now_ms)?;
-        if !exists {
+        let Some(rec) = get_live_record(db, key, now_ms)? else {
             return Ok((Duration::ZERO, false, false));
-        }
-        if expires_at == 0 {
+        };
+        if rec.expires_at_ms == 0 {
             return Ok((Duration::ZERO, true, false));
         }
-        let remaining_ms = expires_at.saturating_sub(now_ms);
+        let remaining_ms = rec.expires_at_ms.saturating_sub(now_ms);
         if remaining_ms <= 0 {
             return Ok((Duration::ZERO, false, false));
         }
@@ -551,16 +542,16 @@ impl Store {
 
         let _lock = self.lock_keys(&[key]);
         let now_ms = now_unix_ms();
-        let (old, mut expires_at, exists) = get_with_expire_at(db, key, now_ms)?;
-
-        let current: i64 = if exists {
-            let bytes = old.unwrap_or_default();
-            let s = std::str::from_utf8(&bytes)
-                .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
-            s.parse::<i64>()
-                .map_err(|_| "ERR value is not an integer or out of range".to_string())?
-        } else {
-            0
+        let (current, mut expires_at) = match get_live_record(db, key, now_ms)? {
+            Some(rec) => {
+                let s = std::str::from_utf8(&rec.value)
+                    .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+                let n = s
+                    .parse::<i64>()
+                    .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
+                (n, rec.expires_at_ms)
+            }
+            None => (0, 0),
         };
 
         let next = current
@@ -568,7 +559,7 @@ impl Store {
             .ok_or_else(|| "ERR increment or decrement would overflow".to_string())?;
 
         self.ensure_disk_write_allowed()?;
-        if !exists || expires_at == 0 {
+        if expires_at == 0 {
             expires_at = now_ms.saturating_add(MAX_TTL.as_millis() as i64);
         }
         let next_str = next.to_string();
@@ -901,6 +892,14 @@ pub fn encode_value(value: &[u8], expires_at_ms: i64) -> Vec<u8> {
     encoded
 }
 
+struct StoredRecord {
+    value: Vec<u8>,
+    expires_at_ms: i64,
+}
+
+/// Decodes a persisted value record.
+/// Returns `Ok((Some(value), expires_at_ms, false))` for a live record, or
+/// `Ok((None, expires_at_ms, true))` when the record has already expired at `now_ms`.
 pub fn decode_value(encoded: &[u8], now_ms: i64) -> Result<(Option<Vec<u8>>, i64, bool), String> {
     if encoded.len() < ENCODED_HEADER_BYTES {
         return Err("corrupt value header".to_string());
@@ -926,21 +925,20 @@ pub fn decode_value(encoded: &[u8], now_ms: i64) -> Result<(Option<Vec<u8>>, i64
     ))
 }
 
-fn get_with_expire_at(
-    db: &DB,
-    key: &[u8],
-    now_ms: i64,
-) -> Result<(Option<Vec<u8>>, i64, bool), String> {
+fn get_live_record(db: &DB, key: &[u8], now_ms: i64) -> Result<Option<StoredRecord>, String> {
     validate_key_value(key, &[])?;
     let read_opts = ReadOptions::default();
     let Some(encoded) = db.get_opt(key, &read_opts).map_err(|e| e.to_string())? else {
-        return Ok((None, 0, false));
+        return Ok(None);
     };
-    let (value, expires_at, expired) = decode_value(&encoded, now_ms)?;
-    if expired {
-        return Ok((None, expires_at, false));
+    let (value, expires_at_ms, is_expired) = decode_value(&encoded, now_ms)?;
+    if is_expired {
+        return Ok(None);
     }
-    Ok((value, expires_at, true))
+    Ok(Some(StoredRecord {
+        value: value.unwrap_or_default(),
+        expires_at_ms,
+    }))
 }
 
 fn put_raw(db: &DB, key: &[u8], encoded: &[u8]) -> Result<(), String> {
