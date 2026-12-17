@@ -1,7 +1,17 @@
-# 构建镜像
-FROM rust:bookworm AS build
+# 构建镜像（国内可通过 --build-arg 指定 1ms 等镜像源及 USE_CN_MIRROR=1 加速 apt 与 crates.io）
+ARG RUST_IMAGE=rust:bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
 
-RUN apt-get update && \
+FROM ${RUST_IMAGE} AS build
+ARG USE_CN_MIRROR=0
+
+RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true; \
+      mkdir -p "${CARGO_HOME:-/usr/local/cargo}"; \
+      printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi && \
+    apt-get update && \
     apt-get install -y --no-install-recommends clang libclang-dev g++ pkg-config && \
     rm -rf /var/lib/apt/lists/*
 
@@ -12,9 +22,14 @@ RUN cargo build --release --bin xrockscache && \
     cp /xrockscache/target/release/xrockscache /out_xrockscache
 
 # 运行镜像
-FROM debian:bookworm-slim
+FROM ${RUNTIME_IMAGE}
+ARG USE_CN_MIRROR=0
 
-RUN apt-get update && \
+RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true; \
+    fi && \
+    apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates redis-tools && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid=999 -r xrockscache && \
