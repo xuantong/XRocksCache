@@ -132,9 +132,12 @@ pub fn build_rocksdb_tuning(mut profile: ResourceProfile) -> RocksDBTuning {
     disk_budget = disk_budget.min(500 * GIB);
 
     let memory_budget = (profile.memory_bytes.saturating_mul(35) / 100).min(3 * GIB);
-    let block_cache_size = (memory_budget.saturating_mul(60) / 100).min(2 * GIB);
-    let write_buffer_total = memory_budget.saturating_mul(30) / 100;
-    let write_buffer_size = round_down_power_of_two(write_buffer_total / 3).min(256 * MIB);
+    // Read-heavy allocation: dedicate 70% of RocksDB memory budget to Block Cache
+    // and 20% to WriteBuffer (with ~60% of host RAM left to OS Page Cache for Blob files).
+    let block_cache_size = (memory_budget.saturating_mul(70) / 100).min(2 * GIB);
+    let write_buffer_total = memory_budget.saturating_mul(20) / 100;
+    let write_buffer_size =
+        round_down_power_of_two(write_buffer_total / 3).clamp(32 * MIB, 256 * MIB);
 
     let target_file_size = round_up_power_of_two(disk_budget / 1024).clamp(64 * MIB, 256 * MIB);
     let blob_file_size = (target_file_size.saturating_mul(4)).clamp(256 * MIB, 1 * GIB);
@@ -167,7 +170,7 @@ pub fn build_rocksdb_tuning(mut profile: ResourceProfile) -> RocksDBTuning {
         soft_pending_compaction_bytes_limit: soft_pending,
         hard_pending_compaction_bytes_limit: hard_pending,
         rate_limiter_bytes_per_sec: rate_limiter,
-        periodic_compaction_seconds: 2 * 60 * 60,
+        periodic_compaction_seconds: 12 * 60 * 60,
         disk_warn_watermark_bytes: disk_budget.saturating_mul(85) / 100,
         disk_slowdown_watermark_bytes: disk_budget.saturating_mul(90) / 100,
         disk_reject_watermark_bytes: disk_budget.saturating_mul(95) / 100,

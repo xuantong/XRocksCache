@@ -567,12 +567,13 @@ impl Server {
             return;
         }
         let pat_lower = String::from_utf8_lossy(&args[2]).to_ascii_lowercase();
-        let params: [(&str, String); 10] = [
+        let params: [(&str, String); 11] = [
             ("databases", self.store.databases().to_string()),
             ("maxclients", self.cfg.maxclients.to_string()),
             ("bind", self.cfg.bind.clone()),
             ("port", self.cfg.port.to_string()),
             ("dir", self.cfg.dir.clone()),
+            ("compaction-schedule", self.cfg.compaction_schedule.clone()),
             ("timeout", "30".to_string()),
             ("maxmemory", self.store.disk_budget_bytes().to_string()),
             ("maxmemory-policy", "noeviction".to_string()),
@@ -814,6 +815,7 @@ active_expire_max_deletes_per_cycle:{}\r\n",
                 "rocksdb_memtable_bytes",
                 "rocksdb_block_cache_usage_bytes",
                 "rocksdb_total_blob_file_size_bytes",
+                "rocksdb_compaction_schedule",
                 "rocksdb_l0_files",
                 "write_rate_bytes_sec",
             ] {

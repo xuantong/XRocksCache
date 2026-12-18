@@ -199,6 +199,7 @@ where
         log_level = %cfg.log_level,
         log_format = %cfg.log_format,
         log_retention_days = cfg.log_retention_days,
+        compaction_schedule = %cfg.compaction_schedule,
         expiration_strategy = "rocksdb_compaction_filter",
         "starting xrockscache"
     );
@@ -208,7 +209,10 @@ where
     }
 
     let profile = detect_resource_profile(&cfg.dir);
-    let rocks_tuning = build_rocksdb_tuning(profile);
+    let mut rocks_tuning = build_rocksdb_tuning(profile);
+    if !cfg.compaction_schedule.eq_ignore_ascii_case("off") {
+        rocks_tuning.periodic_compaction_seconds = 0;
+    }
     info!(
         auto_tuned = rocks_tuning.auto_tuned,
         compression = %rocks_tuning.compression,
@@ -227,6 +231,7 @@ where
         hard_pending_compaction_bytes = rocks_tuning.hard_pending_compaction_bytes_limit,
         rate_limiter_bytes_per_sec = rocks_tuning.rate_limiter_bytes_per_sec,
         periodic_compaction_seconds = rocks_tuning.periodic_compaction_seconds,
+        compaction_schedule = %cfg.compaction_schedule,
         disk_warn_watermark_bytes = rocks_tuning.disk_warn_watermark_bytes,
         disk_slowdown_watermark_bytes = rocks_tuning.disk_slowdown_watermark_bytes,
         disk_reject_watermark_bytes = rocks_tuning.disk_reject_watermark_bytes,
@@ -238,6 +243,7 @@ where
         StoreOptions {
             write_rate_mib: cfg.write_rate_mib,
             databases: cfg.databases,
+            compaction_schedule: cfg.compaction_schedule.clone(),
             tuning: Some(rocks_tuning),
             ..StoreOptions::default()
         },

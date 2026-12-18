@@ -54,10 +54,23 @@ impl Default for ExpirationConfig {
 pub const DEFAULT_DATABASES: usize = 16;
 pub const MAX_DATABASES: usize = 256;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StoreOptions {
     pub write_rate_mib: usize,
     pub databases: usize,
+    pub compaction_schedule: String,
     pub expiration: ExpirationConfig,
     pub tuning: Option<RocksDBTuning>,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            write_rate_mib: 0,
+            databases: 0,
+            compaction_schedule: "02:30".to_string(),
+            expiration: ExpirationConfig::default(),
+            tuning: None,
+        }
+    }
 }

@@ -972,6 +972,7 @@ async fn test_dms_compatibility_commands_type_scan_config_info_time_strlen() {
         cfg_all.contains("databases")
             && cfg_all.contains("maxmemory")
             && cfg_all.contains("maxclients")
+            && cfg_all.contains("compaction-schedule")
     );
 
     assert!(send_resp(
@@ -1005,6 +1006,7 @@ async fn test_dms_compatibility_commands_type_scan_config_info_time_strlen() {
     assert!(info_all.contains("db0:keys="));
     assert!(info_all.contains("rocksdb_block_cache_usage_bytes:"));
     assert!(info_all.contains("rocksdb_total_blob_file_size_bytes:"));
+    assert!(info_all.contains("rocksdb_compaction_schedule:02:30"));
 
     let info_mem = send_resp(&mut conn, &encode_resp(&["INFO", "memory"])).await;
     assert!(info_mem.contains("# Memory"));

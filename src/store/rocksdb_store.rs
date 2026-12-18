@@ -1,18 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone};
 use rocksdb::compaction_filter::Decision;
 use rocksdb::{
-    BlockBasedOptions, Cache, DBCompactionStyle, DBCompressionType, Direction, FlushOptions,
-    IteratorMode, Options, ReadOptions, WriteBatch, WriteBufferManager, WriteOptions, DB,
+    BlockBasedOptions, BottommostLevelCompaction, Cache, CompactOptions, DBCompactionStyle,
+    DBCompressionType, Direction, FlushOptions, IteratorMode, Options, ReadOptions, WriteBatch,
+    WriteBufferManager, WriteOptions, DB,
 };
 use serde::Serialize;
 use tracing::{error, info, warn};
+
+use crate::config::parse_compaction_schedule;
 
 use crate::store::sysinfo::detect_disk_free_bytes;
 use crate::store::tuning::{build_rocksdb_tuning, detect_resource_profile, RocksDBTuning, MIB};
@@ -139,16 +143,19 @@ struct DbTable {
 
 pub struct Store {
     write_limiter: WriteLimiter,
-    lifecycle: RwLock<DbTable>,
+    lifecycle: Arc<RwLock<DbTable>>,
+    closing: Arc<AtomicBool>,
     block_cache: Cache,
     write_buffer_manager: WriteBufferManager,
     databases: usize,
+    compaction_schedule: String,
     stripes: Box<[Mutex<()>; NUM_STRIPES]>,
     dir: PathBuf,
     tuning: RocksDBTuning,
     disk_state: Arc<Mutex<DiskState>>,
     disk_stop: Arc<DiskStopSignal>,
     disk_thread: Mutex<Option<JoinHandle<()>>>,
+    compaction_thread: Mutex<Option<JoinHandle<()>>>,
     scan_cursors: Mutex<ScanCursors>,
     get_hits: AtomicU64,
     get_misses: AtomicU64,
@@ -191,6 +198,7 @@ pub struct StoreStatus {
     pub rocksdb_blob_files_enabled: bool,
     pub rocksdb_blob_gc_enabled: bool,
     pub rocksdb_total_blob_file_size_bytes: u64,
+    pub rocksdb_compaction_schedule: String,
     pub max_key_bytes: usize,
     pub max_value_bytes: usize,
     pub max_ttl_seconds: u64,
@@ -232,10 +240,24 @@ impl Store {
         };
         fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
 
+        let parsed_schedule = parse_compaction_schedule(&opts.compaction_schedule)?;
+        let compaction_schedule_label = match parsed_schedule {
+            Some((h, m)) => format!("{:02}:{:02}", h, m),
+            None => "off".to_string(),
+        };
+
         let mut tuning = match opts.tuning {
             Some(t) if !t.compression.is_empty() => t,
             _ => build_rocksdb_tuning(detect_resource_profile(&base_dir)),
         };
+        // When a daily off-peak compaction schedule (e.g. 02:30) is active, disable RocksDB's
+        // wall-clock-unaware periodic_compaction_seconds so full SST rewrites do not fire during
+        // daytime traffic peaks. When schedule is "off", keep a 12h fallback for TTL reclamation.
+        if parsed_schedule.is_some() {
+            tuning.periodic_compaction_seconds = 0;
+        } else if tuning.periodic_compaction_seconds <= 0 {
+            tuning.periodic_compaction_seconds = 12 * 60 * 60;
+        }
         // Background flush/compaction budget must exceed foreground write-rate-mib (at least 2x)
         // so sustained loads do not starve memtable flushes and trigger RocksDB Write Stalls.
         let min_bg_rate = (opts.write_rate_mib as u64)
@@ -252,7 +274,7 @@ impl Store {
 
         let block_cache = Cache::new_lru_cache(tuning.block_cache_size_bytes as usize);
         let total_wb_budget =
-            (tuning.memory_budget_bytes.saturating_mul(30) / 100).max(64 * MIB) as usize;
+            (tuning.memory_budget_bytes.saturating_mul(20) / 100).max(64 * MIB) as usize;
         let write_buffer_manager =
             WriteBufferManager::new_write_buffer_manager(total_wb_budget, false);
         let databases = opts.databases;
@@ -271,6 +293,9 @@ impl Store {
             }
         }
 
+        let lifecycle = Arc::new(RwLock::new(DbTable { closed: false, dbs }));
+        let closing = Arc::new(AtomicBool::new(false));
+
         let disk_state = Arc::new(Mutex::new(DiskState::default()));
         refresh_disk_usage(&db_root, &disk_state);
 
@@ -288,6 +313,30 @@ impl Store {
             })
             .map_err(|e| e.to_string())?;
 
+        let compaction_handle = if let Some((hour, minute)) = parsed_schedule {
+            let sched_lifecycle = Arc::clone(&lifecycle);
+            let sched_closing = Arc::clone(&closing);
+            let sched_stop = Arc::clone(&disk_stop);
+            let sched_label = compaction_schedule_label.clone();
+            Some(
+                thread::Builder::new()
+                    .name("xrc-daily-compactor".to_string())
+                    .spawn(move || {
+                        run_daily_compaction_loop(
+                            sched_lifecycle,
+                            sched_closing,
+                            sched_stop,
+                            hour,
+                            minute,
+                            &sched_label,
+                        );
+                    })
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+
         let stripes: Vec<Mutex<()>> = (0..NUM_STRIPES).map(|_| Mutex::new(())).collect();
         let stripes: Box<[Mutex<()>; NUM_STRIPES]> = stripes
             .into_boxed_slice()
@@ -297,22 +346,26 @@ impl Store {
         info!(
             dir = %db_root.display(),
             databases,
+            compaction_schedule = %compaction_schedule_label,
             tuning = %tuning,
             "rocksdb store opened"
         );
 
         Ok(Self {
             write_limiter: WriteLimiter::new((opts.write_rate_mib as i64) * 1024 * 1024),
-            lifecycle: RwLock::new(DbTable { closed: false, dbs }),
+            lifecycle,
+            closing,
             block_cache,
             write_buffer_manager,
             databases,
+            compaction_schedule: compaction_schedule_label,
             stripes,
             dir: db_root,
             tuning,
             disk_state,
             disk_stop,
             disk_thread: Mutex::new(Some(handle)),
+            compaction_thread: Mutex::new(compaction_handle),
             scan_cursors: Mutex::new(ScanCursors::new()),
             get_hits: AtomicU64::new(0),
             get_misses: AtomicU64::new(0),
@@ -367,9 +420,26 @@ impl Store {
     }
 
     pub fn close(&self) -> Result<(), String> {
-        let mut table = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
-        table.closed = true;
+        self.closing.store(true, Ordering::SeqCst);
         self.disk_stop.signal();
+
+        // Abort any in-flight scheduled background compaction before joining worker threads
+        // so shutdown completes promptly without deadlocking on the lifecycle write lock.
+        {
+            let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            for db in table.dbs.iter().flatten() {
+                db.cancel_all_background_work(false);
+            }
+        }
+
+        if let Some(handle) = self
+            .compaction_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
         if let Some(handle) = self
             .disk_thread
             .lock()
@@ -378,6 +448,9 @@ impl Store {
         {
             let _ = handle.join();
         }
+
+        let mut table = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        table.closed = true;
         // Drop all DB handles cleanly.
         for slot in table.dbs.iter_mut() {
             let _ = slot.take();
@@ -1082,6 +1155,7 @@ impl Store {
             rocksdb_blob_files_enabled: self.tuning.enable_blob_files,
             rocksdb_blob_gc_enabled: self.tuning.enable_blob_garbage_collection,
             rocksdb_total_blob_file_size_bytes: total_blob_file_size,
+            rocksdb_compaction_schedule: self.compaction_schedule.clone(),
             max_key_bytes: MAX_KEY_BYTES,
             max_value_bytes: MAX_VALUE_BYTES,
             max_ttl_seconds: MAX_TTL.as_secs(),
@@ -1255,6 +1329,10 @@ impl Store {
             self.tuning.periodic_compaction_seconds.to_string(),
         );
         map.insert(
+            "rocksdb_compaction_schedule".to_string(),
+            st.rocksdb_compaction_schedule,
+        );
+        map.insert(
             "disk_warn_watermark_bytes".to_string(),
             st.disk_warn_watermark_bytes.to_string(),
         );
@@ -1385,6 +1463,128 @@ fn db_dir_path(db_root: &Path, db_idx: usize) -> PathBuf {
     db_root.join(format!("db{}", db_idx))
 }
 
+fn next_scheduled_local_run(
+    now: DateTime<Local>,
+    hour: u32,
+    minute: u32,
+    last_run_date: Option<NaiveDate>,
+) -> DateTime<Local> {
+    let target_time = NaiveTime::from_hms_opt(hour, minute, 0).expect("validated HH:MM");
+    let today = now.date_naive();
+    let resolve_day = |date: NaiveDate| -> Option<DateTime<Local>> {
+        let naive = date.and_time(target_time);
+        Local.from_local_datetime(&naive).earliest()
+    };
+
+    if last_run_date != Some(today) {
+        if let Some(today_dt) = resolve_day(today) {
+            if today_dt > now {
+                return today_dt;
+            }
+            // If we woke up right inside the scheduled minute and haven't run today yet, run now.
+            if now.signed_duration_since(today_dt) < chrono::Duration::minutes(1) {
+                return now;
+            }
+        }
+    }
+
+    if let Some(tomorrow) = today.checked_add_days(Days::new(1)) {
+        if let Some(tomorrow_dt) = resolve_day(tomorrow) {
+            return tomorrow_dt;
+        }
+    }
+    now + chrono::Duration::hours(24)
+}
+
+fn run_daily_compaction_loop(
+    lifecycle: Arc<RwLock<DbTable>>,
+    closing: Arc<AtomicBool>,
+    stop: Arc<DiskStopSignal>,
+    hour: u32,
+    minute: u32,
+    schedule_label: &str,
+) {
+    let mut last_run_date: Option<NaiveDate> = None;
+
+    loop {
+        if closing.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let now = Local::now();
+        let next_run = next_scheduled_local_run(now, hour, minute, last_run_date);
+        let remaining = next_run
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+
+        if !remaining.is_zero() {
+            // Re-check wall clock every 60s so NTP adjustments or DST changes stay accurate,
+            // while still waking up immediately on Store::close().
+            if stop.wait_timeout(remaining.min(Duration::from_secs(60))) {
+                break;
+            }
+            continue;
+        }
+
+        last_run_date = Some(now.date_naive());
+        let started = Instant::now();
+        info!(
+            schedule = schedule_label,
+            "starting scheduled daily rocksdb compaction"
+        );
+
+        let mut compacted_dbs = 0usize;
+        let db_count = {
+            let table = lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            if table.closed {
+                break;
+            }
+            table.dbs.len()
+        };
+
+        for db_idx in 0..db_count {
+            if closing.load(Ordering::SeqCst) {
+                break;
+            }
+            let table = lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            if table.closed {
+                break;
+            }
+            let Some(db) = table.dbs[db_idx].as_ref() else {
+                continue;
+            };
+            let db_started = Instant::now();
+            let mut copts = CompactOptions::default();
+            copts.set_bottommost_level_compaction(BottommostLevelCompaction::ForceOptimized);
+            db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &copts);
+            compacted_dbs += 1;
+            let bg_errors = rocks_property_int(db, "rocksdb.background-errors");
+            if bg_errors != 0 {
+                warn!(
+                    db = db_idx,
+                    background_errors = bg_errors,
+                    elapsed_ms = db_started.elapsed().as_millis() as u64,
+                    "scheduled compaction finished with rocksdb background errors"
+                );
+            } else {
+                info!(
+                    db = db_idx,
+                    elapsed_ms = db_started.elapsed().as_millis() as u64,
+                    "scheduled rocksdb compaction completed for db"
+                );
+            }
+        }
+
+        info!(
+            schedule = schedule_label,
+            compacted_dbs,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "scheduled daily rocksdb compaction finished"
+        );
+    }
+}
+
 fn build_db_options(
     tuning: &RocksDBTuning,
     cache: &Cache,
@@ -1394,10 +1594,12 @@ fn build_db_options(
     let mut db_opts = Options::default();
     db_opts.create_if_missing(true);
 
+    // Keep plenty of SST/Blob file descriptors cached open so large 10-80GiB cold-read
+    // datasets avoid repeated open()/close() and index reloads on every point lookup.
     let per_db_max_open_files = if databases > 1 {
-        (256 / databases.clamp(1, 4) as i32).max(64)
+        (4096 / databases.clamp(1, 8) as i32).clamp(512, 2048)
     } else {
-        256
+        2048
     };
 
     // Apply broad RocksDB presets first, then apply XRocksCache's explicit auto-tuned values.
@@ -1409,6 +1611,7 @@ fn build_db_options(
     let mut table_opts = BlockBasedOptions::default();
     table_opts.set_block_cache(cache);
     table_opts.set_cache_index_and_filter_blocks(true);
+    table_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
     table_opts.set_bloom_filter(10.0, false);
     db_opts.set_block_based_table_factory(&table_opts);
 
@@ -1913,5 +2116,84 @@ mod tests {
         // Wait >1.05s so background xrc-disk-sampler thread runs at least one tick.
         thread::sleep(Duration::from_millis(1100));
         store.close().unwrap();
+    }
+
+    #[test]
+    fn test_daily_compaction_schedule_calculation_and_store_modes() {
+        let day = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let make_local = |d: NaiveDate, h: u32, m: u32, s: u32| {
+            let naive = d.and_time(NaiveTime::from_hms_opt(h, m, s).unwrap());
+            Local.from_local_datetime(&naive).earliest().unwrap()
+        };
+
+        // Before 02:30 -> schedules today 02:30:00.
+        let before = make_local(day, 1, 15, 0);
+        let next1 = next_scheduled_local_run(before, 2, 30, None);
+        assert_eq!(next1, make_local(day, 2, 30, 0));
+
+        // Inside the 02:30 minute and not yet run today -> runs immediately.
+        let at_window = make_local(day, 2, 30, 12);
+        let next2 = next_scheduled_local_run(at_window, 2, 30, None);
+        assert_eq!(next2, at_window);
+
+        // Already ran today -> schedules tomorrow 02:30:00.
+        let next3 = next_scheduled_local_run(at_window, 2, 30, Some(day));
+        let tomorrow = day.checked_add_days(Days::new(1)).unwrap();
+        assert_eq!(next3, make_local(tomorrow, 2, 30, 0));
+
+        // Past 02:31 -> schedules tomorrow 02:30:00.
+        let after = make_local(day, 14, 0, 0);
+        let next4 = next_scheduled_local_run(after, 2, 30, None);
+        assert_eq!(next4, make_local(tomorrow, 2, 30, 0));
+
+        // Scheduled mode disables RocksDB wall-clock-unaware periodic compaction (0).
+        let dir_sched = tempfile::tempdir().unwrap();
+        let store_sched = Store::open_with_options(
+            dir_sched.path(),
+            StoreOptions {
+                compaction_schedule: "02:30".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stats_sched = store_sched.stats();
+        assert_eq!(
+            stats_sched
+                .get("rocksdb_compaction_schedule")
+                .map(String::as_str),
+            Some("02:30")
+        );
+        assert_eq!(
+            stats_sched
+                .get("rocksdb_periodic_compaction_sec")
+                .map(String::as_str),
+            Some("0")
+        );
+        store_sched.close().unwrap();
+
+        // Off mode falls back to 12h (43200s) periodic compaction.
+        let dir_off = tempfile::tempdir().unwrap();
+        let store_off = Store::open_with_options(
+            dir_off.path(),
+            StoreOptions {
+                compaction_schedule: "off".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stats_off = store_off.stats();
+        assert_eq!(
+            stats_off
+                .get("rocksdb_compaction_schedule")
+                .map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            stats_off
+                .get("rocksdb_periodic_compaction_sec")
+                .map(String::as_str),
+            Some("43200")
+        );
+        store_off.close().unwrap();
     }
 }

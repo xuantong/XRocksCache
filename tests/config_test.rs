@@ -225,6 +225,40 @@ http-port 9090\n",
     let cfg_auto = Config::load(&auto_workers).unwrap();
     assert!((2..=32).contains(&cfg_auto.workers));
 
+    // `compaction-schedule` defaults to 02:30, supports HH:MM and off/none/disabled.
+    assert_eq!(Config::default().compaction_schedule, "02:30");
+    for (idx, (raw, expected)) in [
+        ("02:30", "02:30"),
+        ("00:00", "00:00"),
+        ("23:59", "23:59"),
+        ("3:05", "03:05"),
+        ("off", "off"),
+        ("NONE", "off"),
+        ("disabled", "off"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = dir.path().join(format!("sched_ok_{}.conf", idx));
+        fs::write(&p, format!("compaction-schedule {}\n", raw)).unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(c.compaction_schedule, *expected);
+    }
+    for (idx, bad_sched) in [
+        "compaction-schedule 24:00\n",
+        "compaction-schedule 12:60\n",
+        "compaction-schedule 2:5\n",
+        "compaction-schedule 02:30:00\n",
+        "compaction-schedule invalid\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = dir.path().join(format!("sched_bad_{}.conf", idx));
+        fs::write(&p, bad_sched).unwrap();
+        assert!(Config::load(&p).is_err(), "accepted {}", bad_sched);
+    }
+
     // Reject single-token line and invalid numeric/boolean values across all keys.
     for (idx, bad) in [
         "onlykey\n",

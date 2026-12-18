@@ -18,7 +18,8 @@ XRocksCache 是一个**超低成本、高速硬盘读缓存**服务（单机、R
 - 协议：Redis RESP2 常用命令 + 可选只读 HTTP API（`/get`、`/mget`、`/exists`、`/ttl`、`/status`、`/health`，详见 [HTTP 只读接口文档](docs/http-api.md)）
 - 多库隔离：支持 Redis 风格多 DB（配置文件通过 `databases` 设置最大库数，默认 `16`，范围 `1..256`），每个 DB 独立存储在 `<dir>/rocksdb/db<N>`（`db1+` 首次写入时按需创建，共享 Block Cache 与统一磁盘水位线）；RESP 连接通过 `SELECT <index>` 切换 DB，HTTP 查询通过 `?db=<index>` 指定 DB，压测工具 `xrcbench` 支持 `-db <index>`
 - 命令：`GET`、`MGET`、`SET`、`MSET`、`DEL`、`EXISTS`、`EXPIRE`、`PEXPIRE`、`TTL`、`PTTL`、`TYPE`、`STRLEN`、`SCAN`（支持 `MATCH`/`COUNT`/`TYPE`，且 `fill_cache(false)` 不污染热块缓存）、`INCR`、`DECR`、`INCRBY`、`DECRBY`、`PING`、`ECHO`、`AUTH`、`HELLO`、`QUIT`、`SELECT`、`INFO [section]`、`DBSIZE`、`CONFIG GET`（只读）、`TIME`、`CLIENT`、`COMMAND`（可直接通过 VPC 内网录入阿里云 DMS 或连接 Redis GUI 查看）
-- 生产存储：RocksDB，启用 LZ4、leveled compaction、blob files、blob GC、TTL compaction filter
+- 生产存储：RocksDB，面向文本/JSON 缓存默认启用 LZ4 压缩、leveled compaction、blob files、blob GC、TTL compaction filter；默认按读多写少策略分配内存（Block Cache 占 RocksDB 预算 70%、Pin L0 索引/布隆过滤器、剩余内存留给 OS Page Cache 加速大 Value Blob 读）并放宽 SST/Blob 文件句柄缓存上限
+- 定时整理：支持配置每日低峰期全量 Compaction 时间（`compaction-schedule`，默认本机时间每日 `02:30`，设为 `off` 时回退为 12 小时周期兜底），避免白天业务高峰触发周期性全量重写
 - 约束：key <= 512KiB，value <= 5MiB，写入 TTL <= 15 天
 - 过期语义：读路径保证过期 key 不可见；RocksDB compaction filter 负责延迟物理清理
 - 配置策略：主配置只保留业务参数，RocksDB 细节由程序根据 CPU、内存和数据盘剩余空间自动计算

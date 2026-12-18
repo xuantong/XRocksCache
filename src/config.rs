@@ -41,6 +41,7 @@ pub struct Config {
     pub databases: usize,
     pub maxclients: usize,
     pub workers: usize,
+    pub compaction_schedule: String,
     pub profile: bool,
 }
 
@@ -71,6 +72,7 @@ impl Default for Config {
             databases: 16,
             maxclients: 1024,
             workers,
+            compaction_schedule: "02:30".to_string(),
             profile: true,
         }
     }
@@ -286,6 +288,17 @@ impl Config {
                         cfg.workers = v as usize;
                     }
                 }
+                "compaction-schedule" => match parse_compaction_schedule(&value) {
+                    Ok(Some((h, m))) => {
+                        cfg.compaction_schedule = format!("{:02}:{:02}", h, m);
+                    }
+                    Ok(None) => {
+                        cfg.compaction_schedule = "off".to_string();
+                    }
+                    Err(msg) => {
+                        return Err(parse_err(&path_str, line_no, &msg));
+                    }
+                },
                 "xrockscache-profile" => {
                     cfg.profile = value.eq_ignore_ascii_case("yes")
                         || value.eq_ignore_ascii_case("true")
@@ -333,4 +346,39 @@ fn parse_bool(value: &str) -> Option<bool> {
         "no" | "false" | "0" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// Parses daily local compaction schedule (`HH:MM` 24-hour clock, or `off`/`none`/`disabled`).
+pub fn parse_compaction_schedule(raw: &str) -> Result<Option<(u32, u32)>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("disabled")
+    {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(
+            "invalid compaction-schedule (expected HH:MM in 24-hour format or off)".to_string(),
+        );
+    }
+    if parts[0].len() > 2 || parts[1].len() != 2 {
+        return Err(
+            "invalid compaction-schedule (expected HH:MM in 24-hour format or off)".to_string(),
+        );
+    }
+    let hour: u32 = parts[0].parse().map_err(|_| {
+        "invalid compaction-schedule (expected HH:MM in 24-hour format or off)".to_string()
+    })?;
+    let minute: u32 = parts[1].parse().map_err(|_| {
+        "invalid compaction-schedule (expected HH:MM in 24-hour format or off)".to_string()
+    })?;
+    if hour > 23 || minute > 59 {
+        return Err(
+            "invalid compaction-schedule (hour must be 00-23, minute must be 00-59)".to_string(),
+        );
+    }
+    Ok(Some((hour, minute)))
 }
