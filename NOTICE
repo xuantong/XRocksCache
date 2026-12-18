@@ -1,12 +1,16 @@
 XRocksCache
 Copyright 2026 XRocksCache contributors
 
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
 中文：
-当前主干为 Go 语言重新实现版本，运行时代码与压测工具均只使用 Go 标准库。
-因此当前源码树只保留根目录 Apache License 2.0 许可证文件，不再保留旧 C++ 版本使用过的第三方依赖许可证目录。
-切换前的 C++ 精简版已保存在本地 Git tag `release_tag_cpp_baseline_20260907`；如需查看旧版本的第三方依赖声明，请检出该 tag。
+当前主干为纯 Rust 实现版本（通过 `rocksdb` crate 集成 RocksDB 存储引擎）。
+本仓库以根目录下的 Apache License 2.0 许可证发布；所有第三方 Rust crate 依赖及其许可证均声明在 `Cargo.toml` 与 `Cargo.lock` 中。
 
 English:
-The current main branch is a Go rewrite. Both the runtime code and benchmark tool use only the Go standard library.
-Therefore the current source tree keeps only the root Apache License 2.0 license file and no longer keeps the third-party dependency license directory used by the previous C++ version.
-The minimal C++ baseline before the switch is preserved in the local Git tag `release_tag_cpp_baseline_20260907`; check out that tag if you need the old third-party dependency notices.
+The current main codebase is implemented in Rust (integrating RocksDB via the `rocksdb` crate).
+This repository is distributed under the Apache License 2.0 in the root `LICENSE` file; all third-party Rust crate dependencies and their licenses are declared in `Cargo.toml` and `Cargo.lock`.
