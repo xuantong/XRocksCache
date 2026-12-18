@@ -1003,6 +1003,8 @@ async fn test_dms_compatibility_commands_type_scan_config_info_time_strlen() {
     assert!(info_all.contains("# Replication"));
     assert!(info_all.contains("role:master"));
     assert!(info_all.contains("db0:keys="));
+    assert!(info_all.contains("rocksdb_block_cache_usage_bytes:"));
+    assert!(info_all.contains("rocksdb_total_blob_file_size_bytes:"));
 
     let info_mem = send_resp(&mut conn, &encode_resp(&["INFO", "memory"])).await;
     assert!(info_mem.contains("# Memory"));

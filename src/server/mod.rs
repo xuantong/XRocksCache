@@ -20,6 +20,8 @@ pub struct Server {
     pub(crate) version: String,
     pub(crate) active: AtomicI64,
     pub(crate) started: Instant,
+    read_workers: usize,
+    write_workers: usize,
     read_sem: Arc<Semaphore>,
     write_sem: Arc<Semaphore>,
 }
@@ -37,14 +39,23 @@ impl Server {
         self.active.load(Ordering::SeqCst)
     }
     pub fn new(cfg: Config, store: Arc<Store>, version: impl Into<String>) -> Arc<Self> {
+        let detected_cpus = crate::store::resources::detect_effective_cpus();
         let write_cap = cfg.workers.clamp(1, 256);
-        let read_cap = cfg.workers.saturating_mul(4).clamp(8, 1024);
+        // Scale read concurrency dynamically with actual host/cgroup CPU cores (8x, capped at 256)
+        // so upgrading ECS vCPUs immediately boosts disk/cache read concurrency without config edits.
+        let read_cap = cfg
+            .workers
+            .max(detected_cpus)
+            .saturating_mul(8)
+            .clamp(16, 256);
         Arc::new(Self {
             cfg,
             store,
             version: version.into(),
             active: AtomicI64::new(0),
             started: Instant::now(),
+            read_workers: read_cap,
+            write_workers: write_cap,
             read_sem: Arc::new(Semaphore::new(read_cap)),
             write_sem: Arc::new(Semaphore::new(write_cap)),
         })
@@ -69,6 +80,8 @@ impl Server {
             version = %self.version,
             addr = %local_addr,
             dir = %self.cfg.dir,
+            read_workers = self.read_workers,
+            write_workers = self.write_workers,
             "server listening"
         );
 

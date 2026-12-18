@@ -1,6 +1,15 @@
 use std::fs;
 use std::path::Path;
 
+/// Detects effective available CPU cores, constrained by Linux cgroup v1/v2 quotas when present.
+pub fn detect_effective_cpus() -> usize {
+    let raw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let (_, cpus) = constrain_resources(0, raw);
+    cpus.max(1)
+}
+
 /// Constrains detected host memory and CPU count using cgroup v1/v2 limits when running on Linux.
 /// On non-Linux hosts or bare-metal environments without cgroup limits, returns the input values unchanged.
 pub fn constrain_resources(memory: u64, cpus: usize) -> (u64, usize) {

@@ -219,6 +219,12 @@ http-port 9090\n",
     assert!(!cfg.http_enabled);
     assert_eq!(cfg.http_port, 9090);
 
+    // `workers auto` resolves dynamically from effective host/cgroup CPU cores.
+    let auto_workers = dir.path().join("workers_auto.conf");
+    fs::write(&auto_workers, "workers auto\n").unwrap();
+    let cfg_auto = Config::load(&auto_workers).unwrap();
+    assert!((2..=32).contains(&cfg_auto.workers));
+
     // Reject single-token line and invalid numeric/boolean values across all keys.
     for (idx, bad) in [
         "onlykey\n",

@@ -186,9 +186,11 @@ pub struct StoreStatus {
     pub rocksdb_background_errors: u64,
     pub rocksdb_oldest_sst_age_sec: i64,
     pub rocksdb_block_cache_bytes: u64,
+    pub rocksdb_block_cache_usage_bytes: u64,
     pub rocksdb_write_buffer_bytes: u64,
     pub rocksdb_blob_files_enabled: bool,
     pub rocksdb_blob_gc_enabled: bool,
+    pub rocksdb_total_blob_file_size_bytes: u64,
     pub max_key_bytes: usize,
     pub max_value_bytes: usize,
     pub max_ttl_seconds: u64,
@@ -981,6 +983,8 @@ impl Store {
         let mut running_compactions = 0u64;
         let mut running_flushes = 0u64;
         let mut background_errors = 0u64;
+        let mut block_cache_usage = 0u64;
+        let mut total_blob_file_size = 0u64;
 
         for (idx, slot) in table.dbs.iter().enumerate() {
             let Some(db) = slot.as_ref() else {
@@ -1008,6 +1012,12 @@ impl Store {
                 .saturating_add(rocks_property_int(db, "rocksdb.num-running-flushes"));
             background_errors = background_errors
                 .saturating_add(rocks_property_int(db, "rocksdb.background-errors"));
+            // All DBs share a single LRU block_cache, so take max instead of summing across DBs
+            // to avoid double-counting when multiple DBs are active.
+            block_cache_usage =
+                block_cache_usage.max(rocks_property_int(db, "rocksdb.block-cache-usage"));
+            total_blob_file_size = total_blob_file_size
+                .saturating_add(rocks_property_int(db, "rocksdb.total-blob-file-size"));
         }
 
         let (usage, free, failed, oldest_sst_age) = {
@@ -1067,9 +1077,11 @@ impl Store {
             rocksdb_background_errors: background_errors,
             rocksdb_oldest_sst_age_sec: oldest_sst_age,
             rocksdb_block_cache_bytes: self.tuning.block_cache_size_bytes,
+            rocksdb_block_cache_usage_bytes: block_cache_usage,
             rocksdb_write_buffer_bytes: self.tuning.write_buffer_size_bytes,
             rocksdb_blob_files_enabled: self.tuning.enable_blob_files,
             rocksdb_blob_gc_enabled: self.tuning.enable_blob_garbage_collection,
+            rocksdb_total_blob_file_size_bytes: total_blob_file_size,
             max_key_bytes: MAX_KEY_BYTES,
             max_value_bytes: MAX_VALUE_BYTES,
             max_ttl_seconds: MAX_TTL.as_secs(),
@@ -1187,6 +1199,10 @@ impl Store {
             st.rocksdb_block_cache_bytes.to_string(),
         );
         map.insert(
+            "rocksdb_block_cache_usage_bytes".to_string(),
+            st.rocksdb_block_cache_usage_bytes.to_string(),
+        );
+        map.insert(
             "rocksdb_write_buffer_bytes".to_string(),
             st.rocksdb_write_buffer_bytes.to_string(),
         );
@@ -1209,6 +1225,10 @@ impl Store {
         map.insert(
             "rocksdb_blob_gc_enabled".to_string(),
             st.rocksdb_blob_gc_enabled.to_string(),
+        );
+        map.insert(
+            "rocksdb_total_blob_file_size_bytes".to_string(),
+            st.rocksdb_total_blob_file_size_bytes.to_string(),
         );
         map.insert(
             "rocksdb_max_background_jobs".to_string(),
@@ -1424,7 +1444,7 @@ fn build_db_options(
         if tuning.enable_blob_garbage_collection {
             db_opts.set_enable_blob_gc(true);
             db_opts.set_blob_gc_age_cutoff(0.25);
-            db_opts.set_blob_gc_force_threshold(0.5);
+            db_opts.set_blob_gc_force_threshold(0.75);
         }
     }
 

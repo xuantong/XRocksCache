@@ -812,6 +812,8 @@ active_expire_max_deletes_per_cycle:{}\r\n",
                 "rocksdb_num_running_compactions",
                 "rocksdb_num_running_flushes",
                 "rocksdb_memtable_bytes",
+                "rocksdb_block_cache_usage_bytes",
+                "rocksdb_total_blob_file_size_bytes",
                 "rocksdb_l0_files",
                 "write_rate_bytes_sec",
             ] {

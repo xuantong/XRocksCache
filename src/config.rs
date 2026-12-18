@@ -46,10 +46,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-        let workers = cpus.clamp(2, 32);
+        let workers = crate::store::resources::detect_effective_cpus().clamp(2, 32);
         Self {
             disk_type: "cloud_essd".to_string(),
             disk_pl: "pl1".to_string(),
@@ -277,13 +274,17 @@ impl Config {
                     cfg.maxclients = v as usize;
                 }
                 "workers" => {
-                    let v: i64 = value
-                        .parse()
-                        .map_err(|_| parse_err(&path_str, line_no, "invalid workers"))?;
-                    if v <= 0 {
-                        return Err(parse_err(&path_str, line_no, "invalid workers"));
+                    if value.eq_ignore_ascii_case("auto") {
+                        cfg.workers = crate::store::resources::detect_effective_cpus().clamp(2, 32);
+                    } else {
+                        let v: i64 = value
+                            .parse()
+                            .map_err(|_| parse_err(&path_str, line_no, "invalid workers"))?;
+                        if v <= 0 {
+                            return Err(parse_err(&path_str, line_no, "invalid workers"));
+                        }
+                        cfg.workers = v as usize;
                     }
-                    cfg.workers = v as usize;
                 }
                 "xrockscache-profile" => {
                     cfg.profile = value.eq_ignore_ascii_case("yes")

@@ -78,25 +78,27 @@ Because XRocksCache is a read-first cache, keep foreground `write-rate-mib` arou
 
 ## Alibaba Cloud live benchmark (`ecs.u2a-c1m2.large` 2C4G + 100GiB ESSD PL1)
 
-> Environment: Alibaba Cloud `ecs.u2a-c1m2.large` (2 vCPU / 4 GiB RAM, 20k/110k storage IOPS, 1.2/10 Gbps storage bandwidth), Ubuntu 24.04 (Linux 6.8), 100GiB `cloud_essd / PL1` data disk (6,800 IOPS / 170 MB/s, mounted at `/data` with `ext4 noatime`), executed via [benchmark/run-2c4g-u2a.sh](benchmark/run-2c4g-u2a.sh) on isolated `db15` (`8.21 GiB` on disk, 5.04M read hits, **0 errors**, zero impact on `db0`).
+> Environment: Alibaba Cloud `ecs.u2a-c1m2.large` (2 vCPU / 4 GiB RAM, 20k/110k storage IOPS, 1.2/10 Gbps storage bandwidth), Ubuntu 24.04 (Linux 6.8), 100GiB `cloud_essd / PL1` data disk (6,800 IOPS / 170 MB/s, mounted at `/data` with `ext4 noatime`), executed via [benchmark/run-2c4g-u2a.sh](benchmark/run-2c4g-u2a.sh) on isolated `db15` (`read_workers=16 / write_workers=2`, `write-rate-mib=35`, `8.86 GiB` on disk, 7.03M read hits, **0 errors**, zero impact on `db0`, `rocksdb_pending_compaction_bytes=162KiB`).
 
-| Scenario | Read ratio / dist | Achieved QPS | Throughput (MiB/s) | GET P50 | GET P99 | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `1KiB × 200K` (~200MiB hot) | 100%R / Zipfian | **47,074** | 46.0 | 0.68 ms | **0.85 ms** | In-RAM hot-read ceiling on 2C4G |
-| `1KiB × 200K` (~200MiB mixed) | 95%R / Zipfian | **44,367** | 43.3 | 0.71 ms | **0.93 ms** | GET P99 is `0.10 ms` at steady 5,000 QPS |
-| `16KiB × 6GiB` **RAM-exceeding cold read** | 100%R / Uniform | **5,775** | 90.2 | 4.46 ms | **11.67 ms** | Pure random ESSD PL1 reads after `drop_caches`; reaches **85%** of 6,800 IOPS cap |
-| `16KiB × 6GiB` RAM-exceeding hot mixed | 95%R / Zipfian | **10,263** | 160.4 | 1.75 ms | **55.57 ms** | >10k QPS and P99 < 100ms with 6GiB dataset on 4GiB RAM |
-| `64KiB × 256MiB` (BlobDB read) | 100%R / Zipfian | **12,792** | 799.5 | 1.23 ms | **2.00 ms** | Sustained BlobDB read throughput |
-| `256KiB × 256MiB` (BlobDB read) | 100%R / Zipfian | **4,531** | 1,132.7 | 3.47 ms | **5.37 ms** | >1.1 GiB/s |
-| `1MiB × 256MiB` (BlobDB read) | 100%R / Zipfian | **1,218** | 1,217.7 | 6.36 ms | **10.62 ms** | >1.2 GiB/s |
+| Scenario | Read ratio / dist | Achieved QPS | Throughput (MiB/s) | GET P50 | GET P99 | SET P99 | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `1KiB × 200K` (~200MiB hot) | 100%R / Zipfian | **53,495** | 52.2 | 0.61 ms | **1.05 ms** | - | In-RAM hot-read ceiling on 2C4G |
+| `1KiB × 200K` (~200MiB mixed) | 95%R / Zipfian | **52,428** | 51.2 | 0.61 ms | **1.06 ms** | 3.15 ms | GET P99 is `0.10 ms` at steady 5,000 QPS |
+| `16KiB × 6GiB` load (BlobDB) | 100% SET | **2,070** | 32.3 | - | - | - | Steady near `write-rate-mib=35` with zero write stalls |
+| `16KiB × 6GiB` **RAM-exceeding cold read** | 100%R / Uniform | **8,696** | 135.9 | 1.79 ms | **17.83 ms** | - | Full random disk reads after `drop_caches` |
+| `16KiB × 6GiB` cold mixed (1,000 QPS) | 95%R / Uniform | **1,000** | 15.6 | 0.16 ms | **1.36 ms** | 1.79 ms | Read/write isolation keeps steady latency < 2ms |
+| `16KiB × 6GiB` RAM-exceeding hot mixed | 95%R / Zipfian | **32,540** | 508.4 | 0.82 ms | **2.00 ms** | 11.14 ms | >32k QPS with 2ms GET P99 on 6GiB dataset / 4GiB RAM |
+| `64KiB × 256MiB` (BlobDB 100R / 95R5W) | 100%R / 95%R | **15,151 / 11,300** | 947 / 706 | 0.99 / 0.13 ms | **2.72 / 1.10 ms** | 28.84 ms | Write rate-limiting no longer blocks GETs |
+| `256KiB × 256MiB` (BlobDB 100R / 95R5W) | 100%R / 95%R | **4,883 / 2,816** | 1,221 / 704 | 2.95 / 0.14 ms | **10.22 / 1.08 ms** | 115.34 ms | >1.2 GiB/s pure read; 1.08ms GET P99 under mixed load |
+| `1MiB × 256MiB` (BlobDB 100R / 95R5W) | 100%R / 95%R | **1,189 / 659** | 1,189 / 659 | 5.90 / 0.59 ms | **18.61 / 3.11 ms** | 230.69 ms | 3.11ms GET P99 even under 1MiB mixed writes |
 
 ### Scaling & upgrade redlines for 2C4G + 100GiB PL1
 
 | Upgrade action | Trigger signals (via DMS `INFO` or `/status`) | Rationale |
 | :--- | :--- | :--- |
-| **Expand data disk<br>`100G → 200–300G PL1`** | Sustained disk cold-read QPS **> 3,500 – 4,000** (or disk IOPS > 4,500), or disk usage nears 85% `warn` watermark (~66 GiB) | 100GiB PL1 random cold-read ceiling is ~5,775 QPS; keep 30%–40% headroom for writes and compaction; expanding disk adds both capacity and IOPS |
-| **Upgrade RAM<br>`2C4G → 2C8G`** | Hot working set exceeds **~2.5 GiB**, driving higher cold-read ratios and sustained **GET P99 > 20–30 ms** | 2C4G effective hot cache is ~2.5GiB (762MiB Block Cache + ~1.8GiB Page Cache); 2C8G expands it to ~6.2GiB |
-| **Upgrade CPU<br>`2C → 4C8G`** | Sustained total QPS **> 15,000 – 20,000**, or CPU > 70% with `rocksdb_l0_files` > 12 and growing `rocksdb_pending_compaction_bytes` | 2 vCPU has ample headroom for read-heavy traffic; upgrade to 4 vCPU under heavy concurrency or frequent large-value compaction |
+| **Expand data disk<br>`100G → 200–300G PL1`** | Sustained disk cold-read QPS **> 4,500 – 5,500** (or disk IOPS > 5,000), or disk usage nears 85% `warn` watermark (~66 GiB) | 100GiB PL1 random cold-read ceiling reached ~8,696 QPS (136 MiB/s); keep 30%–40% headroom for writes and compaction |
+| **Upgrade RAM<br>`2C4G → 2C8G`** | Hot working set exceeds **~2.5 GiB** (`rocksdb_block_cache_usage_bytes` saturated), driving higher cold-read ratios and sustained **GET P99 > 20–30 ms** | 2C4G effective hot cache is ~2.5GiB (762MiB Block Cache + ~1.8GiB Page Cache); 2C8G expands it to ~6.2GiB |
+| **Upgrade CPU<br>`2C → 4C8G`** | Sustained total QPS **> 20,000 – 30,000**, or CPU > 70% with host load > 4 and `rocksdb_l0_files` > 15 | 2C4G sustains 53k 1KiB hot QPS and 32k 6GiB Zipfian QPS; ample headroom for typical read-heavy workloads |
 
 ## Build
 
