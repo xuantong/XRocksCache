@@ -201,6 +201,14 @@ curl -H "Authorization: Bearer secret-key-1" \
 }
 ```
 
+### GET /metrics
+
+Standard Prometheus scrape endpoint (`text/plain; version=0.0.4; charset=utf-8`) exposing hit ratio, GET/SET latency histograms (`xrockscache_get_duration_seconds`, `xrockscache_set_duration_seconds`), Block Cache utilization, Blob total bytes, L0 file count, pending compaction bytes, and disk watermark level. Ready to import into Grafana via [deploy/grafana-dashboard.json](../deploy/grafana-dashboard.json).
+
+```bash
+curl -H "Authorization: Bearer secret-key-1" "http://localhost:8080/metrics"
+```
+
 ### GET /health
 
 Health check endpoint (no authentication required).

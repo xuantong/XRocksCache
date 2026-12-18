@@ -201,6 +201,14 @@ curl -H "Authorization: Bearer secret-key-1" \
 }
 ```
 
+### GET /metrics
+
+标准 Prometheus 指标抓取端点（`text/plain; version=0.0.4; charset=utf-8`），暴露命中率、GET/SET 延迟直方图（`xrockscache_get_duration_seconds`、`xrockscache_set_duration_seconds`）、Block Cache 使用率、Blob 文件总大小、L0 文件数、Pending Compaction 与磁盘水位线，可直接配合 [deploy/grafana-dashboard.json](../deploy/grafana-dashboard.json) 导入 Grafana 监控面板。
+
+```bash
+curl -H "Authorization: Bearer secret-key-1" "http://localhost:8080/metrics"
+```
+
 ### GET /health
 
 健康检查端点（无需鉴权）。

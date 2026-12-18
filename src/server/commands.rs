@@ -15,10 +15,16 @@ impl Server {
         matches!(
             cmd_upper,
             "GET"
+                | "GETDEL"
+                | "GETEX"
                 | "MGET"
                 | "SET"
+                | "SETEX"
+                | "PSETEX"
+                | "SETNX"
                 | "MSET"
                 | "DEL"
+                | "UNLINK"
                 | "EXISTS"
                 | "EXPIRE"
                 | "PEXPIRE"
@@ -41,7 +47,21 @@ impl Server {
     pub(crate) fn is_write_command(cmd_upper: &str) -> bool {
         matches!(
             cmd_upper,
-            "SET" | "MSET" | "DEL" | "EXPIRE" | "PEXPIRE" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
+            "SET"
+                | "SETEX"
+                | "PSETEX"
+                | "SETNX"
+                | "MSET"
+                | "DEL"
+                | "UNLINK"
+                | "GETDEL"
+                | "GETEX"
+                | "EXPIRE"
+                | "PEXPIRE"
+                | "INCR"
+                | "DECR"
+                | "INCRBY"
+                | "DECRBY"
         )
     }
 
@@ -108,10 +128,15 @@ impl Server {
                 return true;
             }
             "GET" => self.cmd_get(w, args, *current_db),
+            "GETDEL" => self.cmd_getdel(w, args, *current_db),
+            "GETEX" => self.cmd_getex(w, args, *current_db),
             "MGET" => self.cmd_mget(w, args, *current_db),
             "SET" => self.cmd_set(w, args, *current_db),
+            "SETEX" => self.cmd_setex(w, args, *current_db, Duration::from_secs(1)),
+            "PSETEX" => self.cmd_setex(w, args, *current_db, Duration::from_millis(1)),
+            "SETNX" => self.cmd_setnx(w, args, *current_db),
             "MSET" => self.cmd_mset(w, args, *current_db),
-            "DEL" => self.cmd_del(w, args, *current_db),
+            "DEL" | "UNLINK" => self.cmd_del(w, args, *current_db),
             "EXISTS" => self.cmd_exists(w, args, *current_db),
             "EXPIRE" => self.cmd_expire(w, args, *current_db, Duration::from_secs(1)),
             "PEXPIRE" => self.cmd_expire(w, args, *current_db, Duration::from_millis(1)),
@@ -325,6 +350,131 @@ impl Server {
                     return;
                 }
                 let _ = w.simple_string("OK");
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_setex<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize, unit: Duration) {
+        if args.len() != 4 {
+            let _ = w.error("ERR wrong number of arguments for 'setex' command");
+            return;
+        }
+        let max_units = if unit == Duration::from_secs(1) {
+            MAX_TTL.as_secs() as i64
+        } else {
+            MAX_TTL.as_millis() as i64
+        };
+        let ttl = match parse_i64(&args[2]) {
+            Some(v) if v > 0 && v <= max_units => unit * (v as u32),
+            _ => {
+                let _ = w.error("ERR invalid expire time; ttl exceeds 15 days or is not positive");
+                return;
+            }
+        };
+        let opts = SetOptions {
+            ttl: Some(ttl),
+            ..Default::default()
+        };
+        match self.store.set_in_db(db, &args[1], &args[3], opts) {
+            Ok(_) => {
+                let _ = w.simple_string("OK");
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_setnx<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
+        if args.len() != 3 {
+            let _ = w.error("ERR wrong number of arguments for 'setnx' command");
+            return;
+        }
+        let opts = SetOptions {
+            mode: SetMode::NX,
+            ..Default::default()
+        };
+        match self.store.set_in_db(db, &args[1], &args[2], opts) {
+            Ok((_, stored)) => {
+                let _ = w.integer(if stored { 1 } else { 0 });
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_getdel<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
+        if args.len() != 2 {
+            let _ = w.error("ERR wrong number of arguments for 'getdel' command");
+            return;
+        }
+        match self.store.get_del_in_db(db, &args[1]) {
+            Ok(Some(v)) => {
+                let _ = w.bulk_bytes(&v);
+            }
+            Ok(None) => {
+                let _ = w.nil();
+            }
+            Err(err) => {
+                let _ = w.error(&format_err(&err));
+            }
+        }
+    }
+
+    fn cmd_getex<W: Write>(&self, w: &mut Writer<W>, args: &[Vec<u8>], db: usize) {
+        if args.len() < 2 {
+            let _ = w.error("ERR wrong number of arguments for 'getex' command");
+            return;
+        }
+        let new_ttl = if args.len() == 2 {
+            None
+        } else {
+            let opt = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
+            match opt.as_str() {
+                "EX" if args.len() == 4 => {
+                    let max_secs = MAX_TTL.as_secs() as i64;
+                    match parse_i64(&args[3]) {
+                        Some(v) if v > 0 && v <= max_secs => Some(Duration::from_secs(v as u64)),
+                        _ => {
+                            let _ = w.error(
+                                "ERR invalid expire time; ttl exceeds 15 days or is not positive",
+                            );
+                            return;
+                        }
+                    }
+                }
+                "PX" if args.len() == 4 => {
+                    let max_ms = MAX_TTL.as_millis() as i64;
+                    match parse_i64(&args[3]) {
+                        Some(v) if v > 0 && v <= max_ms => Some(Duration::from_millis(v as u64)),
+                        _ => {
+                            let _ = w.error(
+                                "ERR invalid expire time; ttl exceeds 15 days or is not positive",
+                            );
+                            return;
+                        }
+                    }
+                }
+                "PERSIST" if args.len() == 3 => {
+                    let _ = w.error("ERR PERSIST is not supported; max TTL is 15 days");
+                    return;
+                }
+                _ => {
+                    let _ = w.error("ERR syntax error");
+                    return;
+                }
+            }
+        };
+        match self.store.get_ex_in_db(db, &args[1], new_ttl) {
+            Ok(Some(v)) => {
+                let _ = w.bulk_bytes(&v);
+            }
+            Ok(None) => {
+                let _ = w.nil();
             }
             Err(err) => {
                 let _ = w.error(&format_err(&err));

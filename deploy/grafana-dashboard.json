@@ -1,0 +1,94 @@
+{
+  "title": "XRocksCache Overview",
+  "uid": "xrockscache-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["xrockscache", "rocksdb", "cache"],
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "GET Hit Ratio",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "xrockscache_get_hit_ratio", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 2 } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Disk Watermark Level",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "xrockscache_disk_watermark_level", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "normal", "color": "green" }, "1": { "text": "warn", "color": "yellow" }, "2": { "text": "slowdown", "color": "orange" }, "3": { "text": "reject", "color": "red" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "RocksDB L0 Files",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "xrockscache_rocksdb_l0_files", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Disk Usage",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "xrockscache_disk_usage_bytes", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Read / Write QPS",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "rate(xrockscache_get_hits_total[1m]) + rate(xrockscache_get_misses_total[1m])", "legendFormat": "GET QPS", "refId": "A" },
+        { "expr": "rate(xrockscache_sets_total[1m])", "legendFormat": "SET QPS", "refId": "B" },
+        { "expr": "rate(xrockscache_dels_total[1m])", "legendFormat": "DEL QPS", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "GET / SET P99 Latency",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum(rate(xrockscache_get_duration_seconds_bucket[1m])) by (le))", "legendFormat": "GET P99", "refId": "A" },
+        { "expr": "histogram_quantile(0.50, sum(rate(xrockscache_get_duration_seconds_bucket[1m])) by (le))", "legendFormat": "GET P50", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum(rate(xrockscache_set_duration_seconds_bucket[1m])) by (le))", "legendFormat": "SET P99", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Block Cache & Blob Files",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "xrockscache_rocksdb_block_cache_usage_bytes", "legendFormat": "Block Cache Used", "refId": "A" },
+        { "expr": "xrockscache_rocksdb_block_cache_bytes", "legendFormat": "Block Cache Capacity", "refId": "B" },
+        { "expr": "xrockscache_rocksdb_blob_files_bytes", "legendFormat": "Blob Files Total", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Pending Compaction & Background Errors",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "xrockscache_rocksdb_pending_compaction_bytes", "legendFormat": "Pending Compaction Bytes", "refId": "A" },
+        { "expr": "xrockscache_rocksdb_background_errors_total", "legendFormat": "Background Errors", "refId": "B" }
+      ]
+    }
+  ]
+}

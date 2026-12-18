@@ -186,15 +186,13 @@ where
     .map_err(|e| format!("init logger failed: {}", e))?;
 
     info!(
-        disk_type = %cfg.disk_type,
-        disk_pl = %cfg.disk_pl,
-        disk_capacity_gib = cfg.disk_capacity_gib,
         version = VERSION,
         config = %cli.config_path,
         bind = %cfg.bind,
         port = cfg.port,
         dir = %cfg.dir,
         databases = cfg.databases,
+        write_rate_mib = cfg.write_rate_mib,
         log_dir = %cfg.log_dir,
         log_level = %cfg.log_level,
         log_format = %cfg.log_format,

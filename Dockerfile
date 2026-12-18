@@ -21,8 +21,9 @@ COPY src ./src
 RUN --mount=type=cache,id=xrc-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=xrc-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=xrc-cargo-target,target=/xrockscache/target \
-    cargo build --release --bin xrockscache && \
-    cp /xrockscache/target/release/xrockscache /out_xrockscache
+    cargo build --release --bin xrockscache --bin xrcbench && \
+    cp /xrockscache/target/release/xrockscache /out_xrockscache && \
+    cp /xrockscache/target/release/xrcbench /out_xrcbench
 
 # 运行镜像
 FROM ${RUNTIME_IMAGE}
@@ -40,7 +41,13 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
     mkdir -p /etc/xrockscache /var/lib/xrockscache && \
     chown -R xrockscache:xrockscache /var/lib/xrockscache
 
+LABEL org.opencontainers.image.title="XRocksCache" \
+      org.opencontainers.image.description="Ultra-low-cost, high-speed disk-backed Redis-compatible read cache powered by RocksDB" \
+      org.opencontainers.image.source="https://github.com/xuantong/XRocksCache" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 COPY --from=build /out_xrockscache /bin/xrockscache
+COPY --from=build /out_xrcbench /bin/xrcbench
 COPY ./LICENSE ./NOTICE /xrockscache/
 COPY ./xrockscache.conf /etc/xrockscache/xrockscache.conf
 

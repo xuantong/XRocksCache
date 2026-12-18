@@ -1,0 +1,23 @@
+services:
+  xrockscache:
+    image: ghcr.io/xuantong/xrockscache:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: xrockscache
+    restart: unless-stopped
+    ports:
+      - "6666:6666"
+      # Expose 8080 if http-enabled yes is configured in xrockscache.conf
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - xrockscache-data:/var/lib/xrockscache
+      # Uncomment to mount a custom configuration file:
+      # - ./xrockscache.conf:/etc/xrockscache/xrockscache.conf:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+volumes:
+  xrockscache-data:

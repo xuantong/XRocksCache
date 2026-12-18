@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -16,7 +17,7 @@ use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::store::{Store, StoreStatus};
+use crate::store::{LatencySnapshot, Store, StoreMetrics, StoreStatus, LATENCY_BUCKETS_US};
 
 pub const MAX_BATCH_KEYS: usize = 64;
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,6 +121,7 @@ pub fn build_router(state: HttpApiState) -> Router {
         .route("/exists", get(handle_exists))
         .route("/ttl", get(handle_ttl))
         .route("/status", get(handle_status))
+        .route("/metrics", get(handle_metrics))
         .route("/health", get(handle_health))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -577,6 +579,198 @@ async fn handle_status(
         )
             .into_response(),
     }
+}
+
+async fn handle_metrics(
+    State(state): State<HttpApiState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &params, "/metrics") {
+        return resp;
+    }
+
+    let store = Arc::clone(&state.store);
+    let uptime_seconds = state.started.elapsed().as_secs();
+    let res = tokio::task::spawn_blocking(move || store.metrics()).await;
+
+    match res {
+        Ok(Ok(metrics)) => {
+            let body = render_prometheus_metrics(&metrics, uptime_seconds);
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )],
+                body,
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => {
+            warn!(error = %err, "http metrics failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn write_prom_histogram(out: &mut String, name: &str, help: &str, snap: &LatencySnapshot) {
+    let _ = writeln!(out, "# HELP {} {}", name, help);
+    let _ = writeln!(out, "# TYPE {} histogram", name);
+    for (idx, &bound_us) in LATENCY_BUCKETS_US.iter().enumerate() {
+        let le = (bound_us as f64) / 1_000_000.0;
+        let _ = writeln!(
+            out,
+            "{}_bucket{{le=\"{}\"}} {}",
+            name, le, snap.cumulative_buckets[idx]
+        );
+    }
+    let _ = writeln!(out, "{}_bucket{{le=\"+Inf\"}} {}", name, snap.count);
+    let _ = writeln!(out, "{}_sum {:.6}", name, snap.sum_seconds);
+    let _ = writeln!(out, "{}_count {}", name, snap.count);
+}
+
+fn render_prometheus_metrics(m: &StoreMetrics, uptime_seconds: u64) -> String {
+    let st = &m.status;
+    let l0_files: u64 = st.rocksdb_l0_files.parse().unwrap_or(0);
+    let wm_code: u8 = match st.disk_watermark_level {
+        "warn" => 1,
+        "slowdown" => 2,
+        "reject" => 3,
+        _ => 0,
+    };
+
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(
+        out,
+        "# HELP xrockscache_up Whether XRocksCache store is open (1=up).\n\
+# TYPE xrockscache_up gauge\n\
+xrockscache_up 1\n\
+# HELP xrockscache_uptime_seconds Process HTTP server uptime in seconds.\n\
+# TYPE xrockscache_uptime_seconds gauge\n\
+xrockscache_uptime_seconds {}\n\
+# HELP xrockscache_get_hits_total Total number of GET/MGET hits.\n\
+# TYPE xrockscache_get_hits_total counter\n\
+xrockscache_get_hits_total {}\n\
+# HELP xrockscache_get_misses_total Total number of GET/MGET misses.\n\
+# TYPE xrockscache_get_misses_total counter\n\
+xrockscache_get_misses_total {}\n\
+# HELP xrockscache_get_hit_ratio Cache GET hit ratio in [0, 1].\n\
+# TYPE xrockscache_get_hit_ratio gauge\n\
+xrockscache_get_hit_ratio {:.6}\n\
+# HELP xrockscache_sets_total Total number of successful SET/MSET writes.\n\
+# TYPE xrockscache_sets_total counter\n\
+xrockscache_sets_total {}\n\
+# HELP xrockscache_dels_total Total number of deleted keys.\n\
+# TYPE xrockscache_dels_total counter\n\
+xrockscache_dels_total {}\n\
+# HELP xrockscache_keys_estimate Estimated total live keys across all databases.\n\
+# TYPE xrockscache_keys_estimate gauge\n\
+xrockscache_keys_estimate {}\n\
+# HELP xrockscache_active_databases Number of lazily opened RocksDB databases.\n\
+# TYPE xrockscache_active_databases gauge\n\
+xrockscache_active_databases {}\n\
+# HELP xrockscache_live_data_bytes Estimated live data bytes across all databases.\n\
+# TYPE xrockscache_live_data_bytes gauge\n\
+xrockscache_live_data_bytes {}\n\
+# HELP xrockscache_disk_usage_bytes Current RocksDB directory disk usage in bytes.\n\
+# TYPE xrockscache_disk_usage_bytes gauge\n\
+xrockscache_disk_usage_bytes {}\n\
+# HELP xrockscache_disk_free_bytes Available free space on data filesystem in bytes.\n\
+# TYPE xrockscache_disk_free_bytes gauge\n\
+xrockscache_disk_free_bytes {}\n\
+# HELP xrockscache_disk_budget_bytes Configured RocksDB disk budget in bytes.\n\
+# TYPE xrockscache_disk_budget_bytes gauge\n\
+xrockscache_disk_budget_bytes {}\n\
+# HELP xrockscache_disk_usage_ratio Ratio of disk_usage_bytes to disk_budget_bytes.\n\
+# TYPE xrockscache_disk_usage_ratio gauge\n\
+xrockscache_disk_usage_ratio {:.6}\n\
+# HELP xrockscache_disk_watermark_level Disk watermark state (0=normal, 1=warn, 2=slowdown, 3=reject).\n\
+# TYPE xrockscache_disk_watermark_level gauge\n\
+xrockscache_disk_watermark_level {}\n\
+# HELP xrockscache_write_rate_limit_bytes_per_sec Configured foreground write rate limit in bytes/sec.\n\
+# TYPE xrockscache_write_rate_limit_bytes_per_sec gauge\n\
+xrockscache_write_rate_limit_bytes_per_sec {}\n\
+# HELP xrockscache_rocksdb_block_cache_bytes Configured shared RocksDB Block Cache capacity in bytes.\n\
+# TYPE xrockscache_rocksdb_block_cache_bytes gauge\n\
+xrockscache_rocksdb_block_cache_bytes {}\n\
+# HELP xrockscache_rocksdb_block_cache_usage_bytes Current shared RocksDB Block Cache usage in bytes.\n\
+# TYPE xrockscache_rocksdb_block_cache_usage_bytes gauge\n\
+xrockscache_rocksdb_block_cache_usage_bytes {}\n\
+# HELP xrockscache_rocksdb_memtable_bytes Current RocksDB active memtable size in bytes.\n\
+# TYPE xrockscache_rocksdb_memtable_bytes gauge\n\
+xrockscache_rocksdb_memtable_bytes {}\n\
+# HELP xrockscache_rocksdb_immutable_memtables Number of unflushed immutable memtables.\n\
+# TYPE xrockscache_rocksdb_immutable_memtables gauge\n\
+xrockscache_rocksdb_immutable_memtables {}\n\
+# HELP xrockscache_rocksdb_l0_files Current number of RocksDB L0 SST files.\n\
+# TYPE xrockscache_rocksdb_l0_files gauge\n\
+xrockscache_rocksdb_l0_files {}\n\
+# HELP xrockscache_rocksdb_pending_compaction_bytes Estimated pending RocksDB compaction bytes.\n\
+# TYPE xrockscache_rocksdb_pending_compaction_bytes gauge\n\
+xrockscache_rocksdb_pending_compaction_bytes {}\n\
+# HELP xrockscache_rocksdb_running_compactions Number of currently running RocksDB compactions.\n\
+# TYPE xrockscache_rocksdb_running_compactions gauge\n\
+xrockscache_rocksdb_running_compactions {}\n\
+# HELP xrockscache_rocksdb_running_flushes Number of currently running RocksDB memtable flushes.\n\
+# TYPE xrockscache_rocksdb_running_flushes gauge\n\
+xrockscache_rocksdb_running_flushes {}\n\
+# HELP xrockscache_rocksdb_background_errors_total Total RocksDB background errors.\n\
+# TYPE xrockscache_rocksdb_background_errors_total counter\n\
+xrockscache_rocksdb_background_errors_total {}\n\
+# HELP xrockscache_rocksdb_blob_files_bytes Total size of RocksDB BlobDB files in bytes.\n\
+# TYPE xrockscache_rocksdb_blob_files_bytes gauge\n\
+xrockscache_rocksdb_blob_files_bytes {}",
+        uptime_seconds,
+        st.get_hits,
+        st.get_misses,
+        st.get_hit_ratio,
+        m.set_ops,
+        m.del_ops,
+        st.keys_estimate,
+        st.active_databases,
+        st.live_data_bytes,
+        st.disk_usage_bytes,
+        st.disk_free_bytes,
+        st.disk_budget_bytes,
+        st.disk_usage_ratio,
+        wm_code,
+        st.write_rate_bytes_sec,
+        st.rocksdb_block_cache_bytes,
+        st.rocksdb_block_cache_usage_bytes,
+        st.rocksdb_memtable_bytes,
+        st.rocksdb_immutable_memtables,
+        l0_files,
+        st.rocksdb_pending_compaction_bytes,
+        st.rocksdb_num_running_compactions,
+        st.rocksdb_num_running_flushes,
+        st.rocksdb_background_errors,
+        st.rocksdb_total_blob_file_size_bytes,
+    );
+
+    write_prom_histogram(
+        &mut out,
+        "xrockscache_get_duration_seconds",
+        "Point GET latency distribution in seconds.",
+        &m.get_latency,
+    );
+    write_prom_histogram(
+        &mut out,
+        "xrockscache_set_duration_seconds",
+        "SET write latency distribution in seconds (including write-rate-mib pacing).",
+        &m.set_latency,
+    );
+
+    out
 }
 
 async fn handle_health() -> impl IntoResponse {

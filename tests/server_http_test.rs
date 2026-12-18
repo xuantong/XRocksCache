@@ -1021,3 +1021,150 @@ async fn test_dms_compatibility_commands_type_scan_config_info_time_strlen() {
     handle.await.unwrap().unwrap();
     store.close().unwrap();
 }
+
+#[tokio::test]
+async fn test_extended_string_commands_and_prometheus_metrics() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+
+    let mut cfg = Config::default();
+    cfg.dir = dir.path().display().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+
+    let srv = Server::new(cfg, Arc::clone(&store), "0.3.0-rust-test");
+    let handle = tokio::spawn(async move { srv.serve(listener, rx).await });
+
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+
+    // SETEX & PSETEX
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["SETEX", "k_ex", "60", "v_ex"])).await,
+        "+OK\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GET", "k_ex"])).await,
+        "$4\r\nv_ex\r\n"
+    );
+    assert_eq!(
+        send_resp(
+            &mut conn,
+            &encode_resp(&["PSETEX", "k_px", "60000", "v_px"])
+        )
+        .await,
+        "+OK\r\n"
+    );
+    assert!(
+        send_resp(&mut conn, &encode_resp(&["SETEX", "k_bad", "0", "v"]))
+            .await
+            .starts_with("-ERR invalid expire time")
+    );
+    assert!(send_resp(&mut conn, &encode_resp(&["SETEX", "k_bad"]))
+        .await
+        .starts_with("-ERR wrong number"));
+
+    // SETNX
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["SETNX", "k_nx", "first"])).await,
+        ":1\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["SETNX", "k_nx", "second"])).await,
+        ":0\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GET", "k_nx"])).await,
+        "$5\r\nfirst\r\n"
+    );
+
+    // GETEX (plain, EX, PX, PERSIST rejection)
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GETEX", "k_nx"])).await,
+        "$5\r\nfirst\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GETEX", "k_nx", "EX", "120"])).await,
+        "$5\r\nfirst\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GETEX", "k_nx", "PX", "60000"])).await,
+        "$5\r\nfirst\r\n"
+    );
+    assert!(
+        send_resp(&mut conn, &encode_resp(&["GETEX", "k_nx", "PERSIST"]))
+            .await
+            .starts_with("-ERR PERSIST is not supported")
+    );
+    assert_eq!(
+        send_resp(
+            &mut conn,
+            &encode_resp(&["GETEX", "missing_key", "EX", "60"])
+        )
+        .await,
+        "$-1\r\n"
+    );
+
+    // GETDEL
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GETDEL", "k_nx"])).await,
+        "$5\r\nfirst\r\n"
+    );
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["GETDEL", "k_nx"])).await,
+        "$-1\r\n"
+    );
+
+    // UNLINK (alias of DEL)
+    assert_eq!(
+        send_resp(&mut conn, &encode_resp(&["UNLINK", "k_ex", "k_px", "nope"])).await,
+        ":2\r\n"
+    );
+
+    // Verify Prometheus /metrics endpoint (both unauthenticated and authenticated)
+    let api_open = HttpApiServer::new(HttpApiConfig {
+        bind: "127.0.0.1".to_string(),
+        port: 0,
+        store: Arc::clone(&store),
+        auth_keys: vec![],
+    });
+    let app_open = api_open.router();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let (htx, mut hrx) = watch::channel(false);
+    let http_task = tokio::spawn(async move {
+        axum::serve(http_listener, app_open)
+            .with_graceful_shutdown(async move {
+                let _ = hrx.wait_for(|v| *v).await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let mut hs = TcpStream::connect(http_addr).await.unwrap();
+    hs.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    hs.read_to_end(&mut raw).await.unwrap();
+    let resp = String::from_utf8_lossy(&raw);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp.contains("text/plain; version=0.0.4"));
+    assert!(resp.contains("xrockscache_up 1"));
+    assert!(resp.contains("xrockscache_get_hits_total"));
+    assert!(resp.contains("xrockscache_sets_total"));
+    assert!(resp.contains("xrockscache_dels_total"));
+    assert!(resp.contains("xrockscache_get_duration_seconds_bucket{le=\"+Inf\"}"));
+    assert!(resp.contains("xrockscache_set_duration_seconds_bucket{le=\"+Inf\"}"));
+    assert!(resp.contains("xrockscache_rocksdb_l0_files"));
+    assert!(resp.contains("xrockscache_disk_watermark_level 0"));
+
+    let _ = htx.send(true);
+    http_task.await.unwrap();
+
+    drop(conn);
+    let _ = tx.send(true);
+    handle.await.unwrap().unwrap();
+    store.close().unwrap();
+}

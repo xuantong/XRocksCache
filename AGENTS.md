@@ -6,7 +6,7 @@
 - 默认配置文件为 `xrockscache.conf`，4C8G 基线配置为 `xrockscache-4c8g.conf`。
 - 产品核心定位为**超低成本高速硬盘读缓存**，聚焦单机、**读多写少**、面向**文本/JSON** 的 String K/V 缓存；高吞吐写入与写密集负载不是目标，不提供 Cluster、Replication、Lua、Search、Pub/Sub 或复杂 Redis 数据结构。
 - 生产存储必须使用 RocksDB（通过 `rocksdb` crate 直接集成，启用 LZ4、leveled compaction、blob files、blob GC 与 TTL compaction filter）。面向文本场景必须保留 LZ4，不要通过关闭压缩换性能，也不要引入破坏 Read-Your-Writes 语义的异步写队列。
-- 生产云盘基线为阿里云 `cloud_essd / PL1`（拒绝 `PL0`）；前台写速率 `write-rate-mib` 必须按单盘吞吐的 20%~25% 限速，后台 Compaction 限速必须 ≥ 2× 前台写限速以防 Write Stall。
+- 生产存储去云厂商硬绑定（历史 `disk-type`/`disk-pl`/`disk-capacity-gib` 配置键平滑兼容忽略）；当前已完成阿里云 `cloud_essd / PL1` 完整实机压测（拒绝低性能 `PL0`），其他云盘或本地 NVMe 均按单盘吞吐的 20%~25% 配置前台写限速 `write-rate-mib`，后台 Compaction 限速必须 ≥ 2× 前台写限速以防 Write Stall。
 - key 最大 512KiB，value 最大 5MiB，写入 TTL 最长 15 天。
 - 优先保证低成本 2C4G / 4C8G 云服务器上的可部署性、可压测性和 100ms 内延迟目标。
 
@@ -16,7 +16,7 @@
 - **读写隔离与读优先**：`workers auto` 按宿主机/cgroup 有效 CPU 核数自动适配，读/写信号量独立（8:1 读优先，读并发 `max(workers, cpu) × 8` 上限 256）防止写限速排队阻塞读路径；轻量无存储命令（`PING`/`ECHO`/`AUTH`/`HELLO`/`SELECT`/`CLIENT`/`COMMAND`/`QUIT`）走异步快路径不进 `spawn_blocking`。
 - **读优先内存与句柄分配**：RocksDB 内存预算占宿主机 35%（其中 70% 给 `BlockCache` 并 Pin L0 索引/布隆过滤器、20% 给共享 `WriteBuffer`），其余约 60% 留给 Linux OS Page Cache 缓 `>=16KiB` 的 Blob 文件；`per_db_max_open_files` 保持在 `512~2048` 避免大数据集冷读频繁开关文件。
 - **离峰定时 Compaction**：`compaction-schedule` 默认本机时间每日 `02:30`，启用时必须将 RocksDB 原生 `periodic_compaction_seconds` 置为 `0` 避免白天高峰突发全量重写，设为 `off` 时回退 12h 周期兜底；`Store::close()` 须先发停机信号、取消后台任务并 join 线程后再获取写锁关闭 DB，防止停机死锁。
-- **DMS / 只读运维兼容**：保持 `SCAN` / `TYPE` / `STRLEN` / `CONFIG GET`（只读）/ `INFO [section]` / `TIME` / `DBSIZE` 与 HTTP `/status` 兼容，且 `SCAN` 必须保持 `fill_cache(false)` 防止管理扫描污染热块缓存。
+- **DMS / 只读运维与云原生监控兼容**：保持 `SCAN` / `TYPE` / `STRLEN` / `CONFIG GET`（只读）/ `INFO [section]` / `TIME` / `DBSIZE`、HTTP `/status` 与标准 Prometheus `/metrics`（含 GET/SET 无锁延迟直方图）兼容，且 `SCAN` 必须保持 `fill_cache(false)` 防止管理扫描污染热块缓存。
 
 ## 构建、测试与发布
 

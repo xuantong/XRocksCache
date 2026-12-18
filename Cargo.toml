@@ -2,8 +2,12 @@
 name = "xrockscache"
 version = "0.3.0"
 edition = "2021"
-description = "Single-node Redis-compatible String K/V cache backed by RocksDB"
+description = "Ultra-low-cost, high-speed disk-backed Redis-compatible read cache powered by RocksDB"
 license = "Apache-2.0"
+repository = "https://github.com/xuantong/XRocksCache"
+readme = "README.md"
+keywords = ["cache", "redis", "rocksdb", "kv", "resp"]
+categories = ["caching", "database-implementations", "network-programming"]
 
 [features]
 default = ["rocksdb-store"]

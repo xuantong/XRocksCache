@@ -34,6 +34,72 @@ const MAX_SCAN_CURSORS: usize = 1024;
 const SCAN_CURSOR_TTL: Duration = Duration::from_secs(300);
 const MAX_SCAN_COUNT: usize = 1000;
 
+/// Prometheus histogram upper bounds in microseconds (0.5ms .. 1s).
+pub const LATENCY_BUCKETS_US: [u64; 11] = [
+    500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
+];
+
+struct LatencyHistogram {
+    buckets: [AtomicU64; 11],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+}
+
+impl LatencyHistogram {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn observe(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        for (idx, &bound) in LATENCY_BUCKETS_US.iter().enumerate() {
+            if us <= bound {
+                self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> LatencySnapshot {
+        let mut cumulative = [0u64; 11];
+        let mut running = 0u64;
+        for (idx, b) in self.buckets.iter().enumerate() {
+            running = running.saturating_add(b.load(Ordering::Relaxed));
+            cumulative[idx] = running;
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        let sum_seconds = (self.sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0;
+        LatencySnapshot {
+            cumulative_buckets: cumulative,
+            count,
+            sum_seconds,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LatencySnapshot {
+    pub cumulative_buckets: [u64; 11],
+    pub count: u64,
+    pub sum_seconds: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoreMetrics {
+    pub status: StoreStatus,
+    pub set_ops: u64,
+    pub del_ops: u64,
+    pub get_latency: LatencySnapshot,
+    pub set_latency: LatencySnapshot,
+}
+
 struct ScanCursorEntry {
     db: usize,
     next_key: Vec<u8>,
@@ -159,6 +225,10 @@ pub struct Store {
     scan_cursors: Mutex<ScanCursors>,
     get_hits: AtomicU64,
     get_misses: AtomicU64,
+    set_ops: AtomicU64,
+    del_ops: AtomicU64,
+    get_latency: LatencyHistogram,
+    set_latency: LatencyHistogram,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,6 +439,10 @@ impl Store {
             scan_cursors: Mutex::new(ScanCursors::new()),
             get_hits: AtomicU64::new(0),
             get_misses: AtomicU64::new(0),
+            set_ops: AtomicU64::new(0),
+            del_ops: AtomicU64::new(0),
+            get_latency: LatencyHistogram::new(),
+            set_latency: LatencyHistogram::new(),
         })
     }
 
@@ -505,6 +579,7 @@ impl Store {
         value: &[u8],
         mut opts: SetOptions,
     ) -> Result<(Option<Vec<u8>>, bool), String> {
+        let started = Instant::now();
         self.validate_db(db_idx)?;
         validate_key_value(key, value)?;
         if let Some(ttl) = opts.ttl {
@@ -541,6 +616,8 @@ impl Store {
                 .unwrap_or(0);
             self.ensure_disk_write_allowed()?;
             put_raw(db, key, &encode_value(value, expires_at))?;
+            self.set_ops.fetch_add(1, Ordering::Relaxed);
+            self.set_latency.observe(started.elapsed());
             return Ok((None, true));
         }
 
@@ -574,6 +651,8 @@ impl Store {
 
         self.ensure_disk_write_allowed()?;
         put_raw(db, key, &encode_value(value, expires_at))?;
+        self.set_ops.fetch_add(1, Ordering::Relaxed);
+        self.set_latency.observe(started.elapsed());
         Ok((existing.map(|r| r.value), true))
     }
 
@@ -594,6 +673,7 @@ impl Store {
         db_idx: usize,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
+        let started = Instant::now();
         self.validate_db(db_idx)?;
         validate_key_value(key, &[])?;
         let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
@@ -602,6 +682,7 @@ impl Store {
         }
         let Some(db) = table.dbs[db_idx].as_ref() else {
             self.get_misses.fetch_add(1, Ordering::Relaxed);
+            self.get_latency.observe(started.elapsed());
             return Ok(None);
         };
         let val = get_live_record(db, key, now_unix_ms())?.map(|r| r.value);
@@ -610,7 +691,74 @@ impl Store {
         } else {
             self.get_misses.fetch_add(1, Ordering::Relaxed);
         }
+        self.get_latency.observe(started.elapsed());
         Ok(val)
+    }
+
+    pub fn get_del_in_db(&self, db_idx: usize, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let started = Instant::now();
+        self.validate_db(db_idx)?;
+        validate_key_value(key, &[])?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            self.get_misses.fetch_add(1, Ordering::Relaxed);
+            self.get_latency.observe(started.elapsed());
+            return Ok(None);
+        };
+        let _lock = self.lock_keys_in_db(db_idx, &[key]);
+        let Some(rec) = get_live_record(db, key, now_unix_ms())? else {
+            self.get_misses.fetch_add(1, Ordering::Relaxed);
+            self.get_latency.observe(started.elapsed());
+            return Ok(None);
+        };
+        delete_raw(db, key)?;
+        self.get_hits.fetch_add(1, Ordering::Relaxed);
+        self.del_ops.fetch_add(1, Ordering::Relaxed);
+        self.get_latency.observe(started.elapsed());
+        Ok(Some(rec.value))
+    }
+
+    pub fn get_ex_in_db(
+        &self,
+        db_idx: usize,
+        key: &[u8],
+        new_ttl: Option<Duration>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(ttl) = new_ttl else {
+            return self.get_with_error_in_db(db_idx, key);
+        };
+        let started = Instant::now();
+        self.validate_db(db_idx)?;
+        validate_key_value(key, &[])?;
+        validate_ttl(ttl)?;
+        let table = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err("ERR store closed".to_string());
+        }
+        let Some(db) = table.dbs[db_idx].as_ref() else {
+            self.get_misses.fetch_add(1, Ordering::Relaxed);
+            self.get_latency.observe(started.elapsed());
+            return Ok(None);
+        };
+        let _lock = self.lock_keys_in_db(db_idx, &[key]);
+        let now_ms = now_unix_ms();
+        let Some(rec) = get_live_record(db, key, now_ms)? else {
+            self.get_misses.fetch_add(1, Ordering::Relaxed);
+            self.get_latency.observe(started.elapsed());
+            return Ok(None);
+        };
+        let charged = key.len() + rec.value.len() + ENCODED_HEADER_BYTES;
+        self.write_limiter.wait(charged as i64)?;
+        self.ensure_disk_write_allowed()?;
+        let expires_at = now_ms.saturating_add(ttl.as_millis() as i64);
+        put_raw(db, key, &encode_value(&rec.value, expires_at))?;
+        self.get_hits.fetch_add(1, Ordering::Relaxed);
+        self.set_ops.fetch_add(1, Ordering::Relaxed);
+        self.get_latency.observe(started.elapsed());
+        Ok(Some(rec.value))
     }
 
     pub fn mget(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
@@ -699,7 +847,13 @@ impl Store {
         }
 
         let write_opts = make_write_options();
-        db.write_opt(batch, &write_opts).map_err(|e| e.to_string())
+        db.write_opt(batch, &write_opts)
+            .map_err(|e| e.to_string())?;
+        if !pairs.is_empty() {
+            self.set_ops
+                .fetch_add(pairs.len() as u64, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub fn del(&self, keys: &[&[u8]]) -> Result<i64, String> {
@@ -740,6 +894,9 @@ impl Store {
         let write_opts = make_write_options();
         db.write_opt(batch, &write_opts)
             .map_err(|e| e.to_string())?;
+        if removed > 0 {
+            self.del_ops.fetch_add(removed as u64, Ordering::Relaxed);
+        }
         Ok(removed)
     }
 
@@ -1159,6 +1316,17 @@ impl Store {
             max_key_bytes: MAX_KEY_BYTES,
             max_value_bytes: MAX_VALUE_BYTES,
             max_ttl_seconds: MAX_TTL.as_secs(),
+        })
+    }
+
+    pub fn metrics(&self) -> Result<StoreMetrics, String> {
+        let status = self.status()?;
+        Ok(StoreMetrics {
+            status,
+            set_ops: self.set_ops.load(Ordering::Relaxed),
+            del_ops: self.del_ops.load(Ordering::Relaxed),
+            get_latency: self.get_latency.snapshot(),
+            set_latency: self.set_latency.snapshot(),
         })
     }
 

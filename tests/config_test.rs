@@ -73,24 +73,19 @@ fn test_write_rate_config() {
 }
 
 #[test]
-fn test_essd_pl1_baseline() {
-    let cfg = Config::default();
-    assert_eq!(cfg.disk_type, "cloud_essd");
-    assert_eq!(cfg.disk_pl, "pl1");
-    assert_eq!(cfg.disk_capacity_gib, 100);
-
+fn test_legacy_cloud_disk_keys_ignored_gracefully() {
     let dir = tempdir().unwrap();
     for (idx, line) in [
-        "disk-pl pl0\n",
-        "disk-type cloud_ssd\n",
-        "disk-capacity-gib 19\n",
+        "disk-type cloud_essd\ndisk-pl pl1\ndisk-capacity-gib 100\n",
+        "disk-type ebs_gp3\ndisk-pl generic\ndisk-capacity-gib 200\n",
+        "disk-type nvme\nwrite-rate-mib 60\n",
     ]
     .iter()
     .enumerate()
     {
-        let path = dir.path().join(format!("essd_{}.conf", idx));
+        let path = dir.path().join(format!("cloud_agnostic_{}.conf", idx));
         fs::write(&path, line).unwrap();
-        assert!(Config::load(&path).is_err(), "accepted {}", line);
+        assert!(Config::load(&path).is_ok(), "rejected {}", line);
     }
 }
 
@@ -203,8 +198,6 @@ http-port 9090\n",
     )
     .unwrap();
     let cfg = Config::load(&full).unwrap();
-    assert_eq!(cfg.disk_pl, "pl1");
-    assert_eq!(cfg.disk_capacity_gib, 250);
     assert_eq!(cfg.write_rate_mib, 64);
     assert_eq!(cfg.bind, "0.0.0.0");
     assert_eq!(cfg.port, 7777);
@@ -262,7 +255,6 @@ http-port 9090\n",
     // Reject single-token line and invalid numeric/boolean values across all keys.
     for (idx, bad) in [
         "onlykey\n",
-        "disk-capacity-gib abc\n",
         "port 0\n",
         "port 65536\n",
         "port abc\n",

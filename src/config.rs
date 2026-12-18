@@ -18,9 +18,6 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    pub disk_type: String,
-    pub disk_pl: String,
-    pub disk_capacity_gib: i64,
     pub write_rate_mib: usize,
     pub bind: String,
     pub port: u16,
@@ -49,9 +46,6 @@ impl Default for Config {
     fn default() -> Self {
         let workers = crate::store::resources::detect_effective_cpus().clamp(2, 32);
         Self {
-            disk_type: "cloud_essd".to_string(),
-            disk_pl: "pl1".to_string(),
-            disk_capacity_gib: 100,
             write_rate_mib: 35,
             bind: "127.0.0.1".to_string(),
             port: 6666,
@@ -106,35 +100,9 @@ impl Config {
             let value = fields[1..].join(" ");
 
             match key.as_str() {
-                "disk-type" => {
-                    if value != "cloud_essd" {
-                        return Err(parse_err(
-                            &path_str,
-                            line_no,
-                            "only cloud_essd is supported",
-                        ));
-                    }
-                    cfg.disk_type = value;
-                }
-                "disk-pl" => {
-                    if !value.eq_ignore_ascii_case("pl1") {
-                        return Err(parse_err(&path_str, line_no, "only ESSD PL1 is supported"));
-                    }
-                    cfg.disk_pl = value.to_ascii_lowercase();
-                }
-                "disk-capacity-gib" => {
-                    let v: i64 = value.parse().map_err(|_| {
-                        parse_err(&path_str, line_no, "disk-capacity-gib must be at least 20")
-                    })?;
-                    if v < 20 {
-                        return Err(parse_err(
-                            &path_str,
-                            line_no,
-                            "disk-capacity-gib must be at least 20",
-                        ));
-                    }
-                    cfg.disk_capacity_gib = v;
-                }
+                // Legacy cloud-vendor metadata keys removed in favor of cloud-agnostic write-rate-mib.
+                // Ignored gracefully so existing config files upgrade without breaking startup.
+                "disk-type" | "disk-pl" | "disk-capacity-gib" => {}
                 "write-rate-mib" => {
                     let v: i64 = value
                         .parse()
