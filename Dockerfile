@@ -18,7 +18,10 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
 WORKDIR /xrockscache
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --bin xrockscache && \
+RUN --mount=type=cache,id=xrc-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=xrc-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=xrc-cargo-target,target=/xrockscache/target \
+    cargo build --release --bin xrockscache && \
     cp /xrockscache/target/release/xrockscache /out_xrockscache
 
 # 运行镜像
