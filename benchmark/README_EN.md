@@ -2,7 +2,7 @@
 
 Chinese documentation is available in [README.md](README.md).
 
-This directory validates XRocksCache capacity, QPS, and latency boundaries on low-cost 2C4G and 4C8G machines. The benchmark client sends RESP requests directly with the Go standard library and does not depend on server runtime code.
+This directory validates XRocksCache capacity, QPS, and latency boundaries on low-cost 2C4G and 4C8G machines. The `xrcbench` client is implemented in standalone Rust (`cargo build --release --no-default-features --bin xrcbench`, with no RocksDB dependency) and supports `-db <index>` targeting.
 
 ## Tools
 
@@ -11,6 +11,7 @@ This directory validates XRocksCache capacity, QPS, and latency boundaries on lo
 - `xrcbench load`: load data across a deterministic key range.
 - `xrcbench run`: run GET/SET benchmarks and output QPS, p50/p95/p99/p999, errors, misses, and time-series JSON.
 - `run_case.sh`: run a matrix for one dataset and value size.
+- `run-2c4g-u2a.sh`: one-command three-stage benchmark suite tailored for Alibaba Cloud `ecs.u2a-c1m2.large` (2C4G + 100GiB ESSD PL1): hot-read baseline, 6GiB RAM-exceeding cold-read disk test, and 64KiB/256KiB/1MiB large-value scaling, isolated on `-db 15` with an automatic Markdown report.
 - `collect_metrics.sh`: collect process RSS, CPU, I/O, disk capacity, and `INFO ALL`.
 - `summarize.py`: summarize one JSON file or a directory into CSV.
 
@@ -80,3 +81,19 @@ XRC_HOST=127.0.0.1 XRC_PORT=6666 \
 ```
 
 When authentication is enabled, set `XRC_PASSWORD` through the environment. Do not write passwords into benchmark result files.
+
+## Alibaba Cloud 2C4G (`ecs.u2a-c1m2.large` + 100GiB ESSD PL1) suite
+
+```bash
+# Quick smoke run (~2-3 min, 1GiB cold dataset + 10s runs, isolated on db15)
+QUICK=1 XRC_PASSWORD='your-password' sudo -E bash benchmark/run-2c4g-u2a.sh
+
+# Full acceptance run (~12-15 min, 6GiB cold dataset > 4GiB RAM + large-value tiers)
+XRC_PASSWORD='your-password' sudo -E bash benchmark/run-2c4g-u2a.sh
+```
+
+The generated Markdown summary is saved to `/tmp/xrcbench-2c4g-u2a-<timestamp>/SUMMARY.md`. To clean up `db15` afterward without touching `db0`:
+
+```bash
+sudo systemctl stop xrockscache && sudo rm -rf /data/xrockscache/rocksdb/db15 && sudo systemctl start xrockscache
+```

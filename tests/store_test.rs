@@ -37,12 +37,67 @@ fn test_rocksdb_tuning_4c8g() {
     assert!(tuning.auto_tuned);
     assert_eq!(tuning.compression, "lz4");
     assert_eq!(tuning.disk_budget_bytes, 80 * GIB);
-    assert_eq!(tuning.max_background_jobs, 3);
+    assert_eq!(tuning.max_background_jobs, 5);
     assert_eq!(tuning.max_subcompactions, 1);
     assert!(tuning.enable_blob_files);
     assert!(tuning.enable_blob_garbage_collection);
     assert!(tuning.block_cache_size_bytes <= 2 * GIB);
     assert!(tuning.write_buffer_size_bytes >= 64 * MIB);
+    assert!(tuning.rate_limiter_bytes_per_sec >= 16 * MIB);
+    assert!(tuning.max_write_buffer_number >= 4);
+
+    // 2C4G + 100GiB profile: base rate_limiter stays proportional without a hardcoded 64MiB floor,
+    // and Store::open_with_options scales background rate to >= 2x foreground write_rate_mib.
+    let tuning_2c4g = build_rocksdb_tuning(ResourceProfile {
+        cpu_cores: 2,
+        memory_bytes: 4 * GIB,
+        disk_free_bytes: 100 * GIB,
+        disk_used_bytes: 0,
+        disk_budget_bytes: 0,
+    });
+    assert_eq!(tuning_2c4g.max_background_jobs, 3);
+    assert_eq!(tuning_2c4g.rate_limiter_bytes_per_sec, 16 * MIB);
+    assert!(tuning_2c4g.max_write_buffer_number >= 4);
+
+    // Low foreground write_rate_mib (10 MiB/s) -> background scales gently to 20 MiB/s (not 64 MiB/s).
+    let dir_low = tempdir().unwrap();
+    let store_low = Store::open_with_options(
+        dir_low.path(),
+        StoreOptions {
+            write_rate_mib: 10,
+            tuning: Some(tuning_2c4g.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bg_low: u64 = store_low
+        .stats()
+        .get("rocksdb_rate_limiter_bytes_sec")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(bg_low, 20 * MIB);
+    store_low.close().unwrap();
+
+    // Higher foreground write_rate_mib (50 MiB/s) -> background scales to 100 MiB/s.
+    let dir_hi = tempdir().unwrap();
+    let store_hi = Store::open_with_options(
+        dir_hi.path(),
+        StoreOptions {
+            write_rate_mib: 50,
+            tuning: Some(tuning_2c4g),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bg_hi: u64 = store_hi
+        .stats()
+        .get("rocksdb_rate_limiter_bytes_sec")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(bg_hi >= 100 * MIB);
+    store_hi.close().unwrap();
 }
 
 #[test]

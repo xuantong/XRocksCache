@@ -44,6 +44,60 @@ XRocksCache 是一个**超低成本、高速硬盘读缓存**服务（单机、R
 > - `PL0`（100GiB 仅 3,000 IOPS / 125 MB/s）在随机冷读与 Compaction 并发时尾延迟不可控，不在支持范围内。
 > - 若需更高单盘 IOPS/吞吐（如 `PL2` 起售 461GiB / 最高 10 万 IOPS、`PL3` 起售 1,261GiB / 最高 100 万 IOPS 或 ESSD AutoPL 预配置 IOPS），需在目标规格上单独压测验收。
 
+## 本地压测参考（Docker 4C8G，非真实云盘验收）
+
+> 说明：以下数据均在本地开发机 Docker 容器（限制 `--cpus=4 --memory=8g`，`xrockscache-4c8g.conf`：`workers=4`、`write-rate-mib=35`、`LZ4`、`BlobDB >= 16KiB`）通过 `xrcbench` 实测得到，**全部 0 错误**。本地数据集可大部分命中页缓存，主要用于验证 Rust 服务端与 RocksDB 路径的开销及大 Value 衰减趋势；真实云盘冷读表现需在目标阿里云 ECS + ESSD PL1 上单独压测（如 `benchmark/run-2c4g-u2a.sh`）。
+
+### 1. 4C8G 混合负载（95% GET / 5% SET，Zipfian）
+
+| 场景 | 目标 QPS | 实测 QPS | GET P50 | GET P99 | SET P99 | 错误数 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1KiB`（200K keys, ~200MiB, `clients=64`） | 2,000 | 2,000 | 0.52 ms | 0.85 ms | 1.15 ms | 0 |
+| `1KiB`（200K keys, ~200MiB, `clients=64`） | 5,000 | 4,999 | 0.53 ms | 0.90 ms | 1.18 ms | 0 |
+| `1KiB`（200K keys, ~200MiB, `clients=64`） | 10,000 | 9,997 | 0.50 ms | 1.33 ms | 1.65 ms | 0 |
+| `1KiB`（200K keys, ~200MiB, `clients=64`） | 无限制 | **19,100** | 3.28 ms | 5.64 ms | 5.96 ms | 0 |
+| `32KiB` BlobDB（10K keys, ~320MiB, `clients=32`） | 1,000 | 1,000 | 0.57 ms | 1.00 ms | 2.42 ms | 0 |
+| `32KiB` BlobDB（10K keys, ~320MiB, `clients=32`） | 3,000 | 3,000 | 0.55 ms | 0.88 ms | 2.49 ms | 0 |
+| `32KiB` BlobDB（10K keys, ~320MiB, `clients=32`） | 无限制 | **11,712** | 2.59 ms | 4.65 ms | 6.82 ms | 0 |
+
+### 2. Value 大小阶梯对比（1KiB ~ 4MiB，每档 ~128MiB 随机数据，Zipfian）
+
+| Value 大小 | 灌库 QPS（`write-rate-mib=35`） | 纯读 100% GET QPS | 纯读 GET P99 | 95R/5W 混合 QPS | 95R/5W GET P99 | 95R/5W SET P99 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1 KiB** | 8,638 | **21,192** | 3.47 ms | 19,123 | 3.47 ms | 3.70 ms |
+| **16 KiB**（BlobDB 阈值） | 2,231 | **17,824** | 4.10 ms | 14,139 | 4.26 ms | 5.57 ms |
+| **64 KiB** | 559 | **15,600** | 4.13 ms | 8,692 | 7.60 ms | 12.71 ms |
+| **256 KiB** | 140 | **9,752** | 3.38 ms | 2,742 | 17.04 ms | 42.47 ms |
+| **1 MiB** | 34.9 | **4,056** | 6.55 ms | 635 | 77.59 ms | 182.45 ms |
+| **2 MiB** | 17.4 | **2,072** | 7.47 ms | 301 | 93.32 ms | 306.18 ms |
+| **4 MiB** | 8.7 | **865** | 14.16 ms | 137 | 121.63 ms | 578.81 ms |
+
+- **纯读表现**：从 `1KiB` 到 `4MiB` 全档位纯读 P99 稳定在 **3.4 ~ 14.2 ms**，大 Value 下也能稳定跑出数 GiB/s 级内存/页缓存读吞吐。
+- **大 Value 写限速行为**：`>= 1MiB` 混合写入时，受默认 `write-rate-mib 35`（35 MiB/s）写预算保护，写请求会按设计排队以防止 Compaction 冲击读路径。
+- **磁盘水位线实测**：在 256MiB tmpfs 容器中验证了 `warn (85%)` → `slowdown (90%)` → `reject (95%)` 三级水位线；触达 `reject` 后写入立即返回 `ERR disk usage exceeds reject watermark or free-space reserve`，读与 `DEL` 恢复路径保持正常。
+
+## 阿里云实机压测（`ecs.u2a-c1m2.large` 2C4G + 100GiB ESSD PL1）
+
+> 实机环境：阿里云 `ecs.u2a-c1m2.large`（2 vCPU / 4 GiB RAM，存储基准 2 万 IOPS / 1.2 Gbps、峰值 11 万 IOPS / 10 Gbps），Ubuntu 24.04（Linux 6.8），数据盘 100GiB `cloud_essd / PL1`（6,800 IOPS / 170 MB/s，挂载于 `/data`，`ext4 noatime`），通过 [benchmark/run-2c4g-u2a.sh](benchmark/run-2c4g-u2a.sh) 在隔离库 `db15` 实测（总落盘 `8.21 GiB`，504 万次读命中、**0 错误**、`db0` 零污染）。
+
+| 场景 | 读比 / 分布 | 实测 QPS | 吞吐 (MiB/s) | GET P50 | GET P99 | 说明 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `1KiB × 200K`（~200MiB 热读） | 100%R / Zipfian | **47,074** | 46.0 | 0.68 ms | **0.85 ms** | 2C4G 内存命中热读极限 |
+| `1KiB × 200K`（~200MiB 混合） | 95%R / Zipfian | **44,367** | 43.3 | 0.71 ms | **0.93 ms** | 5,000 QPS 稳态下 GET P99 仅 `0.10 ms` |
+| `16KiB × 6GiB` **穿透内存全冷读打盘** | 100%R / Uniform | **5,775** | 90.2 | 4.46 ms | **11.67 ms** | `drop_caches` 后纯随机打盘，吃满 100G PL1 理论 IOPS 的 **85%** |
+| `16KiB × 6GiB` 穿透内存热点混合 | 95%R / Zipfian | **10,263** | 160.4 | 1.75 ms | **55.57 ms** | 6GiB > 4GiB 物理内存下仍破 1 万 QPS 且 P99 < 100ms |
+| `64KiB × 256MiB`（BlobDB 纯读） | 100%R / Zipfian | **12,792** | 799.5 | 1.23 ms | **2.00 ms** | BlobDB 热读吞吐稳定 |
+| `256KiB × 256MiB`（BlobDB 纯读） | 100%R / Zipfian | **4,531** | 1,132.7 | 3.47 ms | **5.37 ms** | 突破 1.1 GiB/s |
+| `1MiB × 256MiB`（BlobDB 纯读） | 100%R / Zipfian | **1,218** | 1,217.7 | 6.36 ms | **10.62 ms** | 突破 1.2 GiB/s |
+
+### 2C4G + 100GiB PL1 扩容升级红线（运维决策参考）
+
+| 升级动作 | 触发监控信号（通过 DMS `INFO` 或 `/status` 观察） | 依据 |
+| :--- | :--- | :--- |
+| **扩数据盘容量<br>`100G → 200~300G PL1`** | 纯冷读打盘 QPS 持续 **> 3,500 ~ 4,000**（或云盘 IOPS 持续 > 4,500），或磁盘占用接近 85% `warn` 水位线（~66 GiB） | 100GiB PL1 纯随机冷读极限 ~5,775 QPS，需留 30%~40% 余量给写入与 Compaction；扩盘同步提升容量与 IOPS |
+| **升内存<br>`2C4G → 2C8G`** | 热数据集超过 **~2.5 GiB**，导致冷读比例上升且业务 **GET P99 持续 > 20~30 ms** | 2C4G 有效热缓存 ~2.5GiB（Block Cache 762MiB + Page Cache ~1.8GiB）；升 2C8G 后热缓存扩至 ~6.2GiB |
+| **升 CPU<br>`2C → 4C8G`** | 总 QPS 持续 **> 15,000 ~ 20,000**，或 CPU 长期 > 70% 且 `rocksdb_l0_files` 持续 > 12、`rocksdb_pending_compaction_bytes` 堆积 | 2C4G 常规读多写少 CPU 很宽裕，主要在大流量或高频大 Value Compaction 时升级 4 核 |
+
 ## 构建
 
 资源限制、升级注意事项与待完成的环境验收见 [部署边界与上线验收](docs/production-readiness.md)。测试通过不代表 100G / 1 万 QPS / 100ms 目标已验收。

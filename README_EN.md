@@ -44,6 +44,60 @@ Because XRocksCache is a read-first cache, keep foreground `write-rate-mib` arou
 > - `PL0` (only 3,000 IOPS / 125 MB/s at 100 GiB) cannot sustain tail latency under concurrent cold reads and compaction and is intentionally rejected.
 > - Higher tiers (`PL2` from 461 GiB up to 100k IOPS, `PL3` from 1,261 GiB up to 1M IOPS, or ESSD AutoPL provisioned IOPS) require separate validation on the target disk spec.
 
+## Local benchmark reference (Docker 4C8G, not cloud-disk acceptance)
+
+> Note: Measured locally inside a Docker container (`--cpus=4 --memory=8g`, `xrockscache-4c8g.conf`: `workers=4`, `write-rate-mib=35`, `LZ4`, `BlobDB >= 16KiB`) using `xrcbench`, with **0 errors across all runs**. Because local datasets fit largely in host page cache, these numbers reflect server/RocksDB overhead and value-size scaling; cold-read disk performance must be validated separately on the target Alibaba Cloud ECS + ESSD PL1 node (see `benchmark/run-2c4g-u2a.sh`).
+
+### 1. 4C8G mixed workload (95% GET / 5% SET, Zipfian)
+
+| Scenario | Target QPS | Achieved QPS | GET P50 | GET P99 | SET P99 | Errors |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1KiB` (200K keys, ~200MiB, `clients=64`) | 2,000 | 2,000 | 0.52 ms | 0.85 ms | 1.15 ms | 0 |
+| `1KiB` (200K keys, ~200MiB, `clients=64`) | 5,000 | 4,999 | 0.53 ms | 0.90 ms | 1.18 ms | 0 |
+| `1KiB` (200K keys, ~200MiB, `clients=64`) | 10,000 | 9,997 | 0.50 ms | 1.33 ms | 1.65 ms | 0 |
+| `1KiB` (200K keys, ~200MiB, `clients=64`) | Max | **19,100** | 3.28 ms | 5.64 ms | 5.96 ms | 0 |
+| `32KiB` BlobDB (10K keys, ~320MiB, `clients=32`) | 1,000 | 1,000 | 0.57 ms | 1.00 ms | 2.42 ms | 0 |
+| `32KiB` BlobDB (10K keys, ~320MiB, `clients=32`) | 3,000 | 3,000 | 0.55 ms | 0.88 ms | 2.49 ms | 0 |
+| `32KiB` BlobDB (10K keys, ~320MiB, `clients=32`) | Max | **11,712** | 2.59 ms | 4.65 ms | 6.82 ms | 0 |
+
+### 2. Value-size scaling (1KiB – 4MiB, ~128MiB random dataset per tier, Zipfian)
+
+| Value size | Load QPS (`write-rate-mib=35`) | 100% GET QPS | 100% GET P99 | 95R/5W QPS | 95R/5W GET P99 | 95R/5W SET P99 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1 KiB** | 8,638 | **21,192** | 3.47 ms | 19,123 | 3.47 ms | 3.70 ms |
+| **16 KiB** (BlobDB threshold) | 2,231 | **17,824** | 4.10 ms | 14,139 | 4.26 ms | 5.57 ms |
+| **64 KiB** | 559 | **15,600** | 4.13 ms | 8,692 | 7.60 ms | 12.71 ms |
+| **256 KiB** | 140 | **9,752** | 3.38 ms | 2,742 | 17.04 ms | 42.47 ms |
+| **1 MiB** | 34.9 | **4,056** | 6.55 ms | 635 | 77.59 ms | 182.45 ms |
+| **2 MiB** | 17.4 | **2,072** | 7.47 ms | 301 | 93.32 ms | 306.18 ms |
+| **4 MiB** | 8.7 | **865** | 14.16 ms | 137 | 121.63 ms | 578.81 ms |
+
+- **Read-path scaling**: Pure-read P99 stays within **3.4 – 14.2 ms** from `1KiB` all the way to `4MiB`, sustaining multi-GiB/s memory/page-cache read throughput.
+- **Large-value write protection**: Under 95R/5W with `>= 1MiB` values, the default `write-rate-mib 35` (35 MiB/s) limiter intentionally queues writes to protect read latency and bound compaction pressure.
+- **Disk watermark validation**: Verified in a 256MiB tmpfs container across `warn (85%)` → `slowdown (90%)` → `reject (95%)`; once `reject` triggers, writes immediately return `ERR disk usage exceeds reject watermark or free-space reserve` while reads and `DEL` recovery continue working.
+
+## Alibaba Cloud live benchmark (`ecs.u2a-c1m2.large` 2C4G + 100GiB ESSD PL1)
+
+> Environment: Alibaba Cloud `ecs.u2a-c1m2.large` (2 vCPU / 4 GiB RAM, 20k/110k storage IOPS, 1.2/10 Gbps storage bandwidth), Ubuntu 24.04 (Linux 6.8), 100GiB `cloud_essd / PL1` data disk (6,800 IOPS / 170 MB/s, mounted at `/data` with `ext4 noatime`), executed via [benchmark/run-2c4g-u2a.sh](benchmark/run-2c4g-u2a.sh) on isolated `db15` (`8.21 GiB` on disk, 5.04M read hits, **0 errors**, zero impact on `db0`).
+
+| Scenario | Read ratio / dist | Achieved QPS | Throughput (MiB/s) | GET P50 | GET P99 | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `1KiB × 200K` (~200MiB hot) | 100%R / Zipfian | **47,074** | 46.0 | 0.68 ms | **0.85 ms** | In-RAM hot-read ceiling on 2C4G |
+| `1KiB × 200K` (~200MiB mixed) | 95%R / Zipfian | **44,367** | 43.3 | 0.71 ms | **0.93 ms** | GET P99 is `0.10 ms` at steady 5,000 QPS |
+| `16KiB × 6GiB` **RAM-exceeding cold read** | 100%R / Uniform | **5,775** | 90.2 | 4.46 ms | **11.67 ms** | Pure random ESSD PL1 reads after `drop_caches`; reaches **85%** of 6,800 IOPS cap |
+| `16KiB × 6GiB` RAM-exceeding hot mixed | 95%R / Zipfian | **10,263** | 160.4 | 1.75 ms | **55.57 ms** | >10k QPS and P99 < 100ms with 6GiB dataset on 4GiB RAM |
+| `64KiB × 256MiB` (BlobDB read) | 100%R / Zipfian | **12,792** | 799.5 | 1.23 ms | **2.00 ms** | Sustained BlobDB read throughput |
+| `256KiB × 256MiB` (BlobDB read) | 100%R / Zipfian | **4,531** | 1,132.7 | 3.47 ms | **5.37 ms** | >1.1 GiB/s |
+| `1MiB × 256MiB` (BlobDB read) | 100%R / Zipfian | **1,218** | 1,217.7 | 6.36 ms | **10.62 ms** | >1.2 GiB/s |
+
+### Scaling & upgrade redlines for 2C4G + 100GiB PL1
+
+| Upgrade action | Trigger signals (via DMS `INFO` or `/status`) | Rationale |
+| :--- | :--- | :--- |
+| **Expand data disk<br>`100G → 200–300G PL1`** | Sustained disk cold-read QPS **> 3,500 – 4,000** (or disk IOPS > 4,500), or disk usage nears 85% `warn` watermark (~66 GiB) | 100GiB PL1 random cold-read ceiling is ~5,775 QPS; keep 30%–40% headroom for writes and compaction; expanding disk adds both capacity and IOPS |
+| **Upgrade RAM<br>`2C4G → 2C8G`** | Hot working set exceeds **~2.5 GiB**, driving higher cold-read ratios and sustained **GET P99 > 20–30 ms** | 2C4G effective hot cache is ~2.5GiB (762MiB Block Cache + ~1.8GiB Page Cache); 2C8G expands it to ~6.2GiB |
+| **Upgrade CPU<br>`2C → 4C8G`** | Sustained total QPS **> 15,000 – 20,000**, or CPU > 70% with `rocksdb_l0_files` > 12 and growing `rocksdb_pending_compaction_bytes` | 2 vCPU has ample headroom for read-heavy traffic; upgrade to 4 vCPU under heavy concurrency or frequent large-value compaction |
+
 ## Build
 
 See [deployment boundaries and release acceptance](docs/production-readiness_EN.md) for resource limits, upgrade notes, and pending environment validation. Passing tests does not establish the 100G / 10k QPS / 100ms targets.

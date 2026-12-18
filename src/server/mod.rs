@@ -20,7 +20,8 @@ pub struct Server {
     pub(crate) version: String,
     pub(crate) active: AtomicI64,
     pub(crate) started: Instant,
-    work_sem: Arc<Semaphore>,
+    read_sem: Arc<Semaphore>,
+    write_sem: Arc<Semaphore>,
 }
 
 struct ActiveConnGuard(Arc<Server>);
@@ -36,14 +37,16 @@ impl Server {
         self.active.load(Ordering::SeqCst)
     }
     pub fn new(cfg: Config, store: Arc<Store>, version: impl Into<String>) -> Arc<Self> {
-        let work_cap = cfg.workers.clamp(1, 1024);
+        let write_cap = cfg.workers.clamp(1, 256);
+        let read_cap = cfg.workers.saturating_mul(4).clamp(8, 1024);
         Arc::new(Self {
             cfg,
             store,
             version: version.into(),
             active: AtomicI64::new(0),
             started: Instant::now(),
-            work_sem: Arc::new(Semaphore::new(work_cap)),
+            read_sem: Arc::new(Semaphore::new(read_cap)),
+            write_sem: Arc::new(Semaphore::new(write_cap)),
         })
     }
 
@@ -195,8 +198,14 @@ impl Server {
 
             resp_buf.clear();
             let quit = if Self::is_store_command(&cmd_upper) {
-                // Limit concurrent storage command execution to `workers` to bound memory & RocksDB contention.
-                let Ok(_permit) = self.work_sem.acquire().await else {
+                // Separate read & write concurrency pools so slow/rate-limited writes never
+                // head-of-line block GET/MGET/EXISTS/TTL/INFO on a read-first cache.
+                let sem = if Self::is_write_command(&cmd_upper) {
+                    &self.write_sem
+                } else {
+                    &self.read_sem
+                };
+                let Ok(_permit) = sem.acquire().await else {
                     return;
                 };
 

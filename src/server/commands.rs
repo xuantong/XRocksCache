@@ -36,6 +36,15 @@ impl Server {
         )
     }
 
+    /// Returns true if the storage command mutates data (and may wait on WriteLimiter or RocksDB
+    /// flush pacing). Isolated onto `write_sem` so writes can never starve reads on `read_sem`.
+    pub(crate) fn is_write_command(cmd_upper: &str) -> bool {
+        matches!(
+            cmd_upper,
+            "SET" | "MSET" | "DEL" | "EXPIRE" | "PEXPIRE" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
+        )
+    }
+
     pub fn execute<W: Write>(
         &self,
         w: &mut Writer<W>,

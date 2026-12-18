@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rocksdb::compaction_filter::Decision;
 use rocksdb::{
     BlockBasedOptions, Cache, DBCompactionStyle, DBCompressionType, Direction, FlushOptions,
-    IteratorMode, Options, ReadOptions, WriteBatch, WriteOptions, DB,
+    IteratorMode, Options, ReadOptions, WriteBatch, WriteBufferManager, WriteOptions, DB,
 };
 use serde::Serialize;
 use tracing::{error, info, warn};
@@ -141,6 +141,7 @@ pub struct Store {
     write_limiter: WriteLimiter,
     lifecycle: RwLock<DbTable>,
     block_cache: Cache,
+    write_buffer_manager: WriteBufferManager,
     databases: usize,
     stripes: Box<[Mutex<()>; NUM_STRIPES]>,
     dir: PathBuf,
@@ -229,15 +230,29 @@ impl Store {
         };
         fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
 
-        let tuning = match opts.tuning {
+        let mut tuning = match opts.tuning {
             Some(t) if !t.compression.is_empty() => t,
             _ => build_rocksdb_tuning(detect_resource_profile(&base_dir)),
         };
+        // Background flush/compaction budget must exceed foreground write-rate-mib (at least 2x)
+        // so sustained loads do not starve memtable flushes and trigger RocksDB Write Stalls.
+        let min_bg_rate = (opts.write_rate_mib as u64)
+            .saturating_mul(2)
+            .saturating_mul(MIB)
+            .min(256 * MIB);
+        if tuning.rate_limiter_bytes_per_sec > 0 && tuning.rate_limiter_bytes_per_sec < min_bg_rate
+        {
+            tuning.rate_limiter_bytes_per_sec = min_bg_rate;
+        }
 
         let db_root = base_dir.join("rocksdb");
         fs::create_dir_all(&db_root).map_err(|e| e.to_string())?;
 
         let block_cache = Cache::new_lru_cache(tuning.block_cache_size_bytes as usize);
+        let total_wb_budget =
+            (tuning.memory_budget_bytes.saturating_mul(30) / 100).max(64 * MIB) as usize;
+        let write_buffer_manager =
+            WriteBufferManager::new_write_buffer_manager(total_wb_budget, false);
         let databases = opts.databases;
         let mut dbs: Vec<Option<DB>> = (0..databases).map(|_| None).collect();
 
@@ -247,7 +262,8 @@ impl Store {
             let db_path = db_dir_path(&db_root, db_idx);
             if db_idx == 0 || db_path.is_dir() {
                 fs::create_dir_all(&db_path).map_err(|e| e.to_string())?;
-                let db_opts = build_db_options(&tuning, &block_cache, databases);
+                let db_opts =
+                    build_db_options(&tuning, &block_cache, &write_buffer_manager, databases);
                 let db = DB::open(&db_opts, &db_path).map_err(|e| e.to_string())?;
                 dbs[db_idx] = Some(db);
             }
@@ -287,6 +303,7 @@ impl Store {
             write_limiter: WriteLimiter::new((opts.write_rate_mib as i64) * 1024 * 1024),
             lifecycle: RwLock::new(DbTable { closed: false, dbs }),
             block_cache,
+            write_buffer_manager,
             databases,
             stripes,
             dir: db_root,
@@ -335,7 +352,12 @@ impl Store {
         }
         let db_path = db_dir_path(&self.dir, db_idx);
         fs::create_dir_all(&db_path).map_err(|e| e.to_string())?;
-        let db_opts = build_db_options(&self.tuning, &self.block_cache, self.databases);
+        let db_opts = build_db_options(
+            &self.tuning,
+            &self.block_cache,
+            &self.write_buffer_manager,
+            self.databases,
+        );
         let opened = DB::open(&db_opts, &db_path).map_err(|e| e.to_string())?;
         info!(db = db_idx, dir = %db_path.display(), "rocksdb database opened lazily");
         table.dbs[db_idx] = Some(opened);
@@ -1343,15 +1365,15 @@ fn db_dir_path(db_root: &Path, db_idx: usize) -> PathBuf {
     db_root.join(format!("db{}", db_idx))
 }
 
-fn build_db_options(tuning: &RocksDBTuning, cache: &Cache, databases: usize) -> Options {
+fn build_db_options(
+    tuning: &RocksDBTuning,
+    cache: &Cache,
+    write_buffer_manager: &WriteBufferManager,
+    databases: usize,
+) -> Options {
     let mut db_opts = Options::default();
     db_opts.create_if_missing(true);
 
-    let per_db_write_buf = if databases > 1 {
-        (tuning.write_buffer_size_bytes / databases.clamp(1, 8) as u64).max(16 * MIB)
-    } else {
-        tuning.write_buffer_size_bytes
-    };
     let per_db_max_open_files = if databases > 1 {
         (256 / databases.clamp(1, 4) as i32).max(64)
     } else {
@@ -1361,7 +1383,7 @@ fn build_db_options(tuning: &RocksDBTuning, cache: &Cache, databases: usize) -> 
     // Apply broad RocksDB presets first, then apply XRocksCache's explicit auto-tuned values.
     db_opts.optimize_for_point_lookup(tuning.block_cache_size_bytes / MIB);
     db_opts.optimize_level_style_compaction(
-        (per_db_write_buf * tuning.max_write_buffer_number as u64) as usize,
+        (tuning.write_buffer_size_bytes * tuning.max_write_buffer_number as u64) as usize,
     );
 
     let mut table_opts = BlockBasedOptions::default();
@@ -1370,13 +1392,17 @@ fn build_db_options(tuning: &RocksDBTuning, cache: &Cache, databases: usize) -> 
     table_opts.set_bloom_filter(10.0, false);
     db_opts.set_block_based_table_factory(&table_opts);
 
+    // Share one WriteBufferManager across all DBs so a single active DB can use the full
+    // per-DB memtable size while multi-DB concurrent writes remain globally bounded by RAM.
+    db_opts.set_write_buffer_manager(write_buffer_manager);
+
     db_opts.set_max_open_files(per_db_max_open_files);
     db_opts.set_max_log_file_size((16 * MIB) as usize);
     db_opts.set_keep_log_file_num(4);
     db_opts.set_compression_type(DBCompressionType::Lz4);
     db_opts.set_bottommost_compression_type(DBCompressionType::Lz4);
     db_opts.set_compaction_style(DBCompactionStyle::Level);
-    db_opts.set_write_buffer_size(per_db_write_buf as usize);
+    db_opts.set_write_buffer_size(tuning.write_buffer_size_bytes as usize);
     db_opts.set_max_write_buffer_number(tuning.max_write_buffer_number);
     db_opts.set_min_write_buffer_number_to_merge(tuning.min_write_buffer_number_to_merge);
     db_opts.set_target_file_size_base(tuning.target_file_size_base_bytes);
@@ -1431,9 +1457,10 @@ fn build_db_options(tuning: &RocksDBTuning, cache: &Cache, databases: usize) -> 
 }
 
 fn make_write_options() -> WriteOptions {
-    let mut write_opts = WriteOptions::default();
-    write_opts.set_no_slowdown(true);
-    write_opts
+    // Allow RocksDB to apply smooth brief backpressure during transient memtable flush/L0 pacing
+    // instead of immediately failing client writes with `Status::Incomplete("Write stall")`.
+    // Foreground write speed and disk safety remain strictly bounded by WriteLimiter and watermarks.
+    WriteOptions::default()
 }
 
 fn validate_key_value(key: &[u8], value: &[u8]) -> Result<(), String> {

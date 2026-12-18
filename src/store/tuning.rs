@@ -139,11 +139,13 @@ pub fn build_rocksdb_tuning(mut profile: ResourceProfile) -> RocksDBTuning {
     let target_file_size = round_up_power_of_two(disk_budget / 1024).clamp(64 * MIB, 256 * MIB);
     let blob_file_size = (target_file_size.saturating_mul(4)).clamp(256 * MIB, 1 * GIB);
 
-    let max_background_jobs = (profile.cpu_cores as i32).clamp(2, 3);
+    let max_background_jobs = (profile.cpu_cores as i32 + 1).clamp(3, 6);
     let max_subcompactions = ((profile.cpu_cores / 4) as i32).clamp(1, 2);
 
     let soft_pending = (disk_budget.saturating_mul(5) / 100).min(8 * GIB);
     let hard_pending = (disk_budget.saturating_mul(10) / 100).min(16 * GIB);
+    // Base background compaction/flush budget derived from disk capacity.
+    // Store::open_with_options also ensures it stays >= 2x foreground write-rate-mib.
     let rate_limiter = (disk_budget / 7200).clamp(16 * MIB, 128 * MIB);
 
     RocksDBTuning {
@@ -153,7 +155,7 @@ pub fn build_rocksdb_tuning(mut profile: ResourceProfile) -> RocksDBTuning {
         memory_budget_bytes: memory_budget,
         block_cache_size_bytes: block_cache_size,
         write_buffer_size_bytes: write_buffer_size,
-        max_write_buffer_number: 3,
+        max_write_buffer_number: 4,
         min_write_buffer_number_to_merge: 1,
         target_file_size_base_bytes: target_file_size,
         enable_blob_files: true,
